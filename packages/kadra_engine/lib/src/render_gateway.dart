@@ -113,6 +113,17 @@ abstract interface class EngineRenderSession {
   /// Synchronizes project font assets stored in [assetStoreRoot] into the render session.
   Future<int> syncProjectFonts({required String assetStoreRoot});
 
+  /// Synchronizes project image assets stored in [assetStoreRoot] into the render session cache.
+  Future<int> syncProjectImages({required String assetStoreRoot});
+
+  /// Loads and caches a single image asset from [assetStoreRoot], returning its pixel dimensions.
+  Future<({int width, int height})?> loadImageFromStore({
+    required String assetStoreRoot,
+    required String assetId,
+    required String hash,
+    required String fileExtension,
+  });
+
   /// Closes the session and releases native rasterization and memory resources.
   Future<void> close();
 }

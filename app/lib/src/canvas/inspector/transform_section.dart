@@ -75,6 +75,10 @@ class _TransformSectionState extends State<TransformSection> {
   }
 
   void _applyTransform() {
+    if (_controller.isNodeEffectivelyLocked(widget.node.id)) {
+      _syncControllers();
+      return;
+    }
     final double? x = double.tryParse(_xCtrl.text);
     final double? y = double.tryParse(_yCtrl.text);
     final double? w = double.tryParse(_wCtrl.text);
@@ -112,13 +116,63 @@ class _TransformSectionState extends State<TransformSection> {
     final AppThemeData theme = AppTheme.of(context);
     final AppColors colors = theme.colors;
     final NodeSnapshot node = widget.node;
+    final bool isLocked = _controller.isNodeEffectivelyLocked(node.id);
+    final bool isInheritedLock = _controller.isNodeLockedByAncestor(node.id);
     final int opacityPercent = (node.opacity * 100).round();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
         // Title
-        Text('Transform', style: theme.typography.bodyStrong),
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: Text(
+                'Transform',
+                style: theme.typography.bodyStrong,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const SizedBox(width: AppSpacing.xs),
+            if (isLocked)
+              Flexible(
+                child: Container(
+                  key: const ValueKey<String>('transform-locked-badge'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: AppSpacing.xs,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: colors.surfaceHover,
+                    borderRadius: BorderRadius.circular(AppRadii.sm),
+                    border: Border.all(color: colors.border),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      AppIcon(
+                        AppIcons.locked,
+                        size: AppIconSize.sm,
+                        color: colors.warning,
+                      ),
+                      const SizedBox(width: AppSpacing.xxs),
+                      Flexible(
+                        child: Text(
+                          isInheritedLock ? 'Locked by Group' : 'Locked',
+                          style: theme.typography.caption.copyWith(
+                            color: colors.warning,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
         const SizedBox(height: AppSpacing.sm),
 
         // Position: X & Y
@@ -129,6 +183,7 @@ class _TransformSectionState extends State<TransformSection> {
                 theme: theme,
                 label: 'X',
                 controller: _xCtrl,
+                enabled: !isLocked,
                 onSubmitted: (_) => _applyTransform(),
               ),
             ),
@@ -138,6 +193,7 @@ class _TransformSectionState extends State<TransformSection> {
                 theme: theme,
                 label: 'Y',
                 controller: _yCtrl,
+                enabled: !isLocked,
                 onSubmitted: (_) => _applyTransform(),
               ),
             ),
@@ -153,6 +209,7 @@ class _TransformSectionState extends State<TransformSection> {
                 theme: theme,
                 label: 'W',
                 controller: _wCtrl,
+                enabled: !isLocked,
                 onSubmitted: (_) => _applyTransform(),
               ),
             ),
@@ -162,6 +219,7 @@ class _TransformSectionState extends State<TransformSection> {
                 theme: theme,
                 label: 'H',
                 controller: _hCtrl,
+                enabled: !isLocked,
                 onSubmitted: (_) => _applyTransform(),
               ),
             ),
@@ -177,6 +235,7 @@ class _TransformSectionState extends State<TransformSection> {
                 theme: theme,
                 label: 'Rotate °',
                 controller: _rotCtrl,
+                enabled: !isLocked,
                 onSubmitted: (_) => _applyTransform(),
               ),
             ),
@@ -200,11 +259,29 @@ class _TransformSectionState extends State<TransformSection> {
         ),
         const SizedBox(height: 2),
         AppSlider(
+          key: const ValueKey<String>('transform-opacity-slider'),
           value: node.opacity,
           min: 0.0,
           max: 1.0,
+          semanticLabel: 'Transform opacity',
+          onChangeStart: (_) {
+            _controller.beginOpacityGesture(
+              'Adjust Opacity',
+              owner: 'inspector:opacity',
+            );
+          },
           onChanged: (double val) {
-            _controller.updateOpacity(node.id, val);
+            _controller.updateOpacityGesture(
+              node.id,
+              val,
+              owner: 'inspector:opacity',
+            );
+          },
+          onChangeEnd: (_) {
+            _controller.commitGesture(owner: 'inspector:opacity');
+          },
+          onChangeCancel: () {
+            _controller.cancelGesture(owner: 'inspector:opacity');
           },
         ),
         const SizedBox(height: AppSpacing.xs),
@@ -318,6 +395,7 @@ class _TransformSectionState extends State<TransformSection> {
     required String label,
     required TextEditingController controller,
     required ValueChanged<String> onSubmitted,
+    bool enabled = true,
   }) {
     final AppColors colors = theme.colors;
 
@@ -333,7 +411,7 @@ class _TransformSectionState extends State<TransformSection> {
           Text(
             label,
             style: theme.typography.caption.copyWith(
-              color: colors.textSecondary,
+              color: enabled ? colors.textSecondary : colors.textDisabled,
               fontWeight: FontWeight.w600,
             ),
           ),
@@ -341,6 +419,8 @@ class _TransformSectionState extends State<TransformSection> {
           Expanded(
             child: AppTextField(
               controller: controller,
+              enabled: enabled,
+              readOnly: !enabled,
               onSubmitted: onSubmitted,
             ),
           ),

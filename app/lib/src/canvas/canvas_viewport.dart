@@ -7,6 +7,7 @@ import 'package:kadra_design/kadra_design.dart';
 import 'package:kadra_engine/kadra_engine.dart';
 
 import 'canvas_viewport_controller.dart';
+import 'controller/canvas_editor_controller.dart';
 import 'gizmos/canvas_overlay_painter.dart';
 import 'interaction/canvas_interaction_controller.dart';
 import 'pixel_grid_painter.dart';
@@ -26,6 +27,7 @@ class CanvasViewport extends StatefulWidget {
     super.key,
     required this.session,
     this.documentSession,
+    this.editorController,
     this.selectionModel,
     this.controller,
     this.sceneId,
@@ -39,6 +41,9 @@ class CanvasViewport extends StatefulWidget {
 
   /// Optional active document session for editing operations and gestures.
   final EngineDocumentSession? documentSession;
+
+  /// Optional workspace editor controller for bidirectional document sync.
+  final CanvasEditorController? editorController;
 
   /// Optional selection model. If null, a local model is managed.
   final CanvasSelectionModel? selectionModel;
@@ -76,6 +81,8 @@ class _CanvasViewportState extends State<CanvasViewport> {
   bool _loading = true;
   String? _error;
   bool _initialFitDone = false;
+  int _renderFrameSeq = 0;
+  int _lastSeenDocRevision = -1;
 
   @override
   void initState() {
@@ -93,8 +100,21 @@ class _CanvasViewportState extends State<CanvasViewport> {
       widget.session.height.toDouble(),
     );
 
+    widget.editorController?.addListener(_onEditorControllerChanged);
+    _lastSeenDocRevision = widget.editorController?.documentRevision ?? -1;
+
     _initInteractionController();
     _initTextureAndRender();
+  }
+
+  void _onEditorControllerChanged() {
+    final CanvasEditorController? ctrl = widget.editorController;
+    if (ctrl == null || !mounted) return;
+    if (ctrl.documentRevision != _lastSeenDocRevision) {
+      _lastSeenDocRevision = ctrl.documentRevision;
+      _interactionController?.refreshBounds();
+      _renderFrame();
+    }
   }
 
   void _initInteractionController() {
@@ -114,6 +134,9 @@ class _CanvasViewportState extends State<CanvasViewport> {
         selectionModel: _selectionModel!,
         sceneId: widget.sceneId,
         onFrameRequested: _renderFrame,
+        onDocumentMutated: () {
+          widget.editorController?.reloadDocument();
+        },
       );
     }
   }
@@ -121,6 +144,11 @@ class _CanvasViewportState extends State<CanvasViewport> {
   @override
   void didUpdateWidget(covariant CanvasViewport oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.editorController != widget.editorController) {
+      oldWidget.editorController?.removeListener(_onEditorControllerChanged);
+      widget.editorController?.addListener(_onEditorControllerChanged);
+      _lastSeenDocRevision = widget.editorController?.documentRevision ?? -1;
+    }
     if (oldWidget.documentSession != widget.documentSession ||
         oldWidget.session != widget.session) {
       _interactionController?.dispose();
@@ -135,12 +163,16 @@ class _CanvasViewportState extends State<CanvasViewport> {
       _initTextureAndRender();
     } else if (oldWidget.sceneId != widget.sceneId ||
         oldWidget.timestampUs != widget.timestampUs) {
+      if (oldWidget.sceneId != widget.sceneId) {
+        _interactionController?.setSceneId(widget.sceneId);
+      }
       _renderFrame();
     }
   }
 
   @override
   void dispose() {
+    widget.editorController?.removeListener(_onEditorControllerChanged);
     _interactionController?.dispose();
     if (_ownsSelectionModel) {
       _selectionModel?.dispose();
@@ -178,13 +210,16 @@ class _CanvasViewportState extends State<CanvasViewport> {
   }
 
   Future<void> _renderFrame() async {
+    if (!mounted || widget.session.isClosed) return;
+    final int seq = ++_renderFrameSeq;
     try {
       final RenderFrame frame = await widget.session.renderFrame(
         sceneId: widget.sceneId,
         timestampUs: widget.timestampUs,
       );
 
-      if (!mounted) return;
+      // Discard stale frames if a newer render request superseded this one
+      if (!mounted || seq != _renderFrameSeq) return;
 
       _controller.canvasSize = Size(
         frame.width.toDouble(),
@@ -214,7 +249,7 @@ class _CanvasViewportState extends State<CanvasViewport> {
         );
         final ui.Codec codec = await descriptor.instantiateCodec();
         final ui.FrameInfo frameInfo = await codec.getNextFrame();
-        if (!mounted) {
+        if (!mounted || seq != _renderFrameSeq) {
           frameInfo.image.dispose();
           return;
         }
@@ -226,7 +261,7 @@ class _CanvasViewportState extends State<CanvasViewport> {
         });
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _renderFrameSeq) return;
       setState(() {
         _loading = false;
         _error = e.toString();
@@ -398,6 +433,8 @@ class _CanvasViewportState extends State<CanvasViewport> {
                                     accentColor: colors.accent,
                                     guideColor: const Color(0xFFFF2A8D),
                                     handleFillColor: colors.surface,
+                                    isSelectionLocked: _interactionController!
+                                        .isSelectionLocked,
                                   ),
                                 );
                               },

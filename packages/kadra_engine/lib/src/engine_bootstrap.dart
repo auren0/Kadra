@@ -30,12 +30,11 @@ typedef EngineLogger = void Function(
 Future<EngineState> bootstrapEngineGateway({
   bool isWeb = kIsWeb,
   ExternalLibrary? externalLibrary,
+  String storageDir = '',
   NativeGatewayFactory? nativeGatewayFactory,
   EngineLogger? logger,
 }) async {
   final EngineLogger log = logger ?? _defaultLogger;
-  final NativeGatewayFactory factory =
-      nativeGatewayFactory ?? NativeEngineGateway.create;
 
   if (isWeb) {
     try {
@@ -54,9 +53,12 @@ Future<EngineState> bootstrapEngineGateway({
 
   // Native platform bootstrap
   try {
-    final NativeEngineGateway gateway = await factory(
-      externalLibrary: externalLibrary,
-    );
+    final NativeEngineGateway gateway = nativeGatewayFactory != null
+        ? await nativeGatewayFactory(externalLibrary: externalLibrary)
+        : await NativeEngineGateway.create(
+            externalLibrary: externalLibrary,
+            storageDir: storageDir,
+          );
     final String pong = await gateway.ping();
     if (pong != 'pong') {
       throw StateError('Unexpected ping response from native Rust core: $pong');

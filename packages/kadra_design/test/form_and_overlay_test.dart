@@ -164,6 +164,114 @@ void main() {
 
       focusNode.dispose();
     });
+
+    testWidgets(
+      '5b. AppSlider lifecycle emits start -> changes -> end on continuous drag',
+      (WidgetTester tester) async {
+        double sliderValue = 0.5;
+        final List<String> events = <String>[];
+
+        await tester.pumpWidget(
+          _host(
+            StatefulBuilder(
+              builder: (BuildContext context, StateSetter setState) {
+                return SizedBox(
+                  width: 300,
+                  child: AppSlider(
+                    value: sliderValue,
+                    min: 0.0,
+                    max: 1.0,
+                    onChangeStart: (double v) => events.add('start'),
+                    onChanged: (double v) {
+                      events.add('change');
+                      setState(() => sliderValue = v);
+                    },
+                    onChangeEnd: (double v) => events.add('end'),
+                    onChangeCancel: () => events.add('cancel'),
+                  ),
+                );
+              },
+            ),
+          ),
+        );
+
+        final TestGesture gesture = await tester.startGesture(
+          tester.getCenter(find.byType(AppSlider)),
+        );
+        await tester.pump();
+        for (int i = 0; i < 6; i++) {
+          await gesture.moveBy(const Offset(12, 0));
+          await tester.pump();
+        }
+        await gesture.up();
+        await tester.pump();
+
+        expect(events.where((String e) => e == 'start').length, 1);
+        expect(
+          events.where((String e) => e == 'change').length,
+          greaterThan(1),
+        );
+        expect(events.where((String e) => e == 'end').length, 1);
+        expect(events.where((String e) => e == 'cancel').length, 0);
+        expect(events.first, 'start');
+        expect(events.last, 'end');
+      },
+    );
+
+    testWidgets(
+      '5c. AppSlider pointer cancel and dispose during drag emit onChangeCancel',
+      (WidgetTester tester) async {
+        double sliderValue = 0.5;
+        int cancels = 0;
+        int ends = 0;
+
+        await tester.pumpWidget(
+          _host(
+            StatefulBuilder(
+              builder: (BuildContext context, StateSetter setState) {
+                return SizedBox(
+                  width: 300,
+                  child: AppSlider(
+                    value: sliderValue,
+                    min: 0.0,
+                    max: 1.0,
+                    onChangeStart: (_) {},
+                    onChanged: (double v) => setState(() => sliderValue = v),
+                    onChangeEnd: (_) => ends++,
+                    onChangeCancel: () => cancels++,
+                  ),
+                );
+              },
+            ),
+          ),
+        );
+
+        final TestGesture gesture = await tester.startGesture(
+          tester.getCenter(find.byType(AppSlider)),
+        );
+        await tester.pump();
+        await gesture.moveBy(const Offset(30, 0));
+        await tester.pump();
+        await gesture.cancel();
+        await tester.pump();
+
+        expect(cancels, 1);
+        expect(ends, 0);
+
+        // Start a second drag and dispose widget mid-drag
+        final TestGesture gesture2 = await tester.startGesture(
+          tester.getCenter(find.byType(AppSlider)),
+        );
+        await tester.pump();
+        await gesture2.moveBy(const Offset(30, 0));
+        await tester.pump();
+
+        await tester.pumpWidget(_host(const SizedBox.shrink()));
+        await tester.pump();
+        expect(cancels, 2);
+        await gesture2.up();
+      },
+    );
   });
 
   group('AppToggle', () {

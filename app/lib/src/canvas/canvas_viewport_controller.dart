@@ -67,6 +67,22 @@ class CanvasViewportController extends ChangeNotifier {
     return _translation + canvasPoint * _scale;
   }
 
+  /// Returns the canvas-space coordinate of the current visible viewport center.
+  ///
+  /// Falls back to [fallbackCanvasSize] / [canvasSize] center when layout has
+  /// not completed yet.
+  Offset visibleCenterInCanvas({Size? fallbackCanvasSize}) {
+    final Size? vSize = viewportSize;
+    if (vSize != null && vSize.width > 0 && vSize.height > 0) {
+      return screenToCanvas(Offset(vSize.width / 2, vSize.height / 2));
+    }
+    final Size? cSize = fallbackCanvasSize ?? canvasSize;
+    if (cSize != null && cSize.width > 0 && cSize.height > 0) {
+      return Offset(cSize.width / 2, cSize.height / 2);
+    }
+    return Offset.zero;
+  }
+
   /// Pans the camera by the given screen [delta].
   void pan(Offset delta) {
     _translation += delta;

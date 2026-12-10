@@ -33,10 +33,18 @@ class _LayerTreePanelState extends State<LayerTreePanel> {
   int? _draggingDisplayIndex;
   int? _targetDisplayIndex;
   bool _isDragAbove = false;
+  Offset? _dragStartGlobalPos;
+  bool _dragThresholdExceeded = false;
+  final Map<String, GlobalKey> _rowKeys = <String, GlobalKey>{};
   final AppPopoverController _blendModePopoverController =
       AppPopoverController();
 
+  static const double _dragStartThresholdPx = 4.0;
+
   CanvasEditorController get _controller => widget.controller;
+
+  GlobalKey _keyForNode(String nodeId) =>
+      _rowKeys.putIfAbsent(nodeId, GlobalKey.new);
 
   @override
   void initState() {
@@ -78,17 +86,79 @@ class _LayerTreePanelState extends State<LayerTreePanel> {
     }
   }
 
-  Future<void> _handleReorder(int fromDisplayIdx, int toDisplayIdx) async {
-    final List<NodeSnapshot> nodes = _controller.activeNodes;
-    if (nodes.isEmpty || fromDisplayIdx == toDisplayIdx) return;
+  bool _canDropOnto(LayerTreeEntry source, LayerTreeEntry target) {
+    return source.node.parentId == target.node.parentId &&
+        source.node.trackId == target.node.trackId;
+  }
 
-    // Convert display indices (reversed) to actual indices in scene.nodes
-    final int actualTotal = nodes.length;
-    final int fromActualIdx = (actualTotal - 1) - fromDisplayIdx;
-    final int toActualIdx = (actualTotal - 1) - toDisplayIdx;
+  Future<void> _handleReorder(
+    List<LayerTreeEntry> entries,
+    int fromDisplayIdx,
+    int toDisplayIdx,
+    bool isAbove,
+  ) async {
+    if (fromDisplayIdx < 0 ||
+        fromDisplayIdx >= entries.length ||
+        toDisplayIdx < 0 ||
+        toDisplayIdx >= entries.length) {
+      return;
+    }
 
-    final NodeSnapshot node = nodes[fromActualIdx];
-    await _controller.reorderNode(node.id, fromActualIdx, toActualIdx);
+    final LayerTreeEntry source = entries[fromDisplayIdx];
+    final LayerTreeEntry target = entries[toDisplayIdx];
+
+    // Explicitly disallow cross-group and cross-track drops
+    if (!_canDropOnto(source, target)) {
+      return;
+    }
+
+    final int siblingCount = source.siblingCount;
+    if (siblingCount <= 1) return;
+
+    // Sibling display indices (0 = top-most sibling, siblingCount - 1 = bottom-most)
+    final int srcDisplaySib =
+        (siblingCount - 1) - source.siblingIndexFromBottom;
+    final int dstDisplaySib =
+        (siblingCount - 1) - target.siblingIndexFromBottom;
+
+    final int insertPos = isAbove ? dstDisplaySib : dstDisplaySib + 1;
+    final int newDisplaySib = insertPos > srcDisplaySib
+        ? insertPos - 1
+        : insertPos;
+
+    if (newDisplaySib == srcDisplaySib) {
+      // No actual order change -> do not create an Undo record
+      return;
+    }
+
+    final int toSiblingIndexFromBottom = (siblingCount - 1) - newDisplaySib;
+
+    await _controller.reorderNodeInScope(
+      source.node.id,
+      toSiblingIndexFromBottom,
+      validateParent: true,
+      targetParentId: source.node.parentId,
+      validateTrack: true,
+      targetTrackId: source.node.trackId,
+    );
+  }
+
+  (int, bool)? _hitTestRowAtGlobalPosition(
+    List<LayerTreeEntry> entries,
+    Offset globalPos,
+  ) {
+    for (int i = 0; i < entries.length; i++) {
+      final GlobalKey? key = _rowKeys[entries[i].node.id];
+      final BuildContext? ctx = key?.currentContext;
+      if (ctx == null) continue;
+      final RenderObject? ro = ctx.findRenderObject();
+      if (ro is! RenderBox || !ro.hasSize) continue;
+      final Offset local = ro.globalToLocal(globalPos);
+      if (local.dy >= 0 && local.dy <= ro.size.height) {
+        return (i, local.dy < ro.size.height / 2.0);
+      }
+    }
+    return null;
   }
 
   @override
@@ -97,8 +167,8 @@ class _LayerTreePanelState extends State<LayerTreePanel> {
     final AppColors colors = theme.colors;
 
     final List<NodeSnapshot> nodes = _controller.activeNodes;
-    // Display list: top visual layer (nodes.last) is at top of panel
-    final List<NodeSnapshot> displayNodes = nodes.reversed.toList();
+    final List<LayerTreeEntry> displayEntries =
+        _controller.activeScene?.buildLayerTreeEntries() ?? <LayerTreeEntry>[];
 
     final String? primaryId = _controller.selectionModel.primarySelection;
     final NodeSnapshot? selectedNode = primaryId != null
@@ -163,9 +233,9 @@ class _LayerTreePanelState extends State<LayerTreePanel> {
 
           // Layer List or Empty State
           Expanded(
-            child: displayNodes.isEmpty
+            child: displayEntries.isEmpty
                 ? _buildEmptyState(theme)
-                : _buildLayerList(theme, displayNodes),
+                : _buildLayerList(theme, displayEntries),
           ),
 
           // Selected Layer Quick Properties Bar (Opacity + Blend Mode)
@@ -210,60 +280,106 @@ class _LayerTreePanelState extends State<LayerTreePanel> {
     );
   }
 
-  Widget _buildLayerList(AppThemeData theme, List<NodeSnapshot> displayNodes) {
+  Widget _buildLayerList(
+    AppThemeData theme,
+    List<LayerTreeEntry> displayEntries,
+  ) {
     return ListView.builder(
-      itemCount: displayNodes.length,
+      itemCount: displayEntries.length,
       itemBuilder: (BuildContext context, int index) {
-        final NodeSnapshot node = displayNodes[index];
+        final LayerTreeEntry entry = displayEntries[index];
+        final NodeSnapshot node = entry.node;
         final bool isSelected = _controller.selectionModel.isSelected(node.id);
         final bool isPrimary =
             _controller.selectionModel.primarySelection == node.id;
+        final bool isEffectivelyLocked = _controller.isNodeEffectivelyLocked(
+          node.id,
+        );
 
-        final bool isTarget = _targetDisplayIndex == index;
+        final bool isTarget =
+            _dragThresholdExceeded && _targetDisplayIndex == index;
 
         return Listener(
-          onPointerDown: (_) {
+          key: _keyForNode(node.id),
+          onPointerDown: (PointerDownEvent event) {
             _draggingDisplayIndex = index;
+            _dragStartGlobalPos = event.position;
+            _dragThresholdExceeded = false;
+            _targetDisplayIndex = null;
           },
           onPointerMove: (PointerMoveEvent event) {
-            if (_draggingDisplayIndex == null) return;
-            // Determine drag direction and target
-            final RenderBox? box = context.findRenderObject() as RenderBox?;
-            if (box == null) return;
-            final Offset localPos = box.globalToLocal(event.position);
-            final double rowHeight = box.size.height;
-            final bool above = localPos.dy < (rowHeight / 2.0);
-            if (_targetDisplayIndex != index || _isDragAbove != above) {
+            if (_draggingDisplayIndex == null || _dragStartGlobalPos == null) {
+              return;
+            }
+            if (!_dragThresholdExceeded) {
+              if ((event.position - _dragStartGlobalPos!).dy.abs() <
+                  _dragStartThresholdPx) {
+                return;
+              }
+              _dragThresholdExceeded = true;
+            }
+
+            final (int, bool)? hit = _hitTestRowAtGlobalPosition(
+              displayEntries,
+              event.position,
+            );
+            if (hit == null) {
+              if (_targetDisplayIndex != null) {
+                setState(() => _targetDisplayIndex = null);
+              }
+              return;
+            }
+
+            final int targetIdx = hit.$1;
+            final bool above = hit.$2;
+            final LayerTreeEntry sourceEntry =
+                displayEntries[_draggingDisplayIndex!];
+            final LayerTreeEntry targetEntry = displayEntries[targetIdx];
+
+            if (!_canDropOnto(sourceEntry, targetEntry)) {
+              if (_targetDisplayIndex != null) {
+                setState(() => _targetDisplayIndex = null);
+              }
+              return;
+            }
+
+            if (_targetDisplayIndex != targetIdx || _isDragAbove != above) {
               setState(() {
-                _targetDisplayIndex = index;
+                _targetDisplayIndex = targetIdx;
                 _isDragAbove = above;
               });
             }
           },
           onPointerUp: (_) {
-            if (_draggingDisplayIndex != null && _targetDisplayIndex != null) {
-              final int from = _draggingDisplayIndex!;
-              final int to = _targetDisplayIndex!;
-              _draggingDisplayIndex = null;
-              _targetDisplayIndex = null;
-              _handleReorder(from, to);
-            } else {
-              _draggingDisplayIndex = null;
-              _targetDisplayIndex = null;
-              setState(() {});
+            final int? from = _draggingDisplayIndex;
+            final int? to = _targetDisplayIndex;
+            final bool above = _isDragAbove;
+            final bool didDrag = _dragThresholdExceeded;
+
+            _draggingDisplayIndex = null;
+            _targetDisplayIndex = null;
+            _dragStartGlobalPos = null;
+            _dragThresholdExceeded = false;
+
+            if (didDrag && from != null && to != null) {
+              _handleReorder(displayEntries, from, to, above);
             }
+            if (mounted) setState(() {});
           },
           onPointerCancel: (_) {
             setState(() {
               _draggingDisplayIndex = null;
               _targetDisplayIndex = null;
+              _dragStartGlobalPos = null;
+              _dragThresholdExceeded = false;
             });
           },
           child: LayerRowItem(
             node: node,
             isSelected: isSelected,
             isPrimary: isPrimary,
-            depth: node.parentId != null ? 1 : 0,
+            depth: entry.depth,
+            isEffectivelyLocked: isEffectivelyLocked,
             isDragTarget: isTarget,
             isDragAbove: _isDragAbove,
             onTap: () => _handleTapRow(node.id),
@@ -314,11 +430,29 @@ class _LayerTreePanelState extends State<LayerTreePanel> {
           ),
           const SizedBox(height: 2),
           AppSlider(
+            key: const ValueKey<String>('layers-opacity-slider'),
             value: selectedNode.opacity,
             min: 0.0,
             max: 1.0,
+            semanticLabel: 'Layer opacity',
+            onChangeStart: (_) {
+              _controller.beginOpacityGesture(
+                'Adjust Layer Opacity',
+                owner: 'layers:opacity',
+              );
+            },
             onChanged: (double val) {
-              _controller.updateOpacity(selectedNode.id, val);
+              _controller.updateOpacityGesture(
+                selectedNode.id,
+                val,
+                owner: 'layers:opacity',
+              );
+            },
+            onChangeEnd: (_) {
+              _controller.commitGesture(owner: 'layers:opacity');
+            },
+            onChangeCancel: () {
+              _controller.cancelGesture(owner: 'layers:opacity');
             },
           ),
           const SizedBox(height: AppSpacing.xs),

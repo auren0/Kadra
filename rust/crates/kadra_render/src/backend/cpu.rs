@@ -4,9 +4,10 @@ use super::RenderBackend;
 use crate::command::DrawCommand;
 use crate::error::RenderError;
 use crate::geometry::Rect;
+use crate::image_cache::{CachedImageState, DecodedImage, ImageCache};
 use crate::text::FontManager;
 use crate::types::{RenderOptions, RenderResult};
-use kadra_doc::{BlendMode, ColorRgba, ColorSpace, ShapeFill, ShapeStroke};
+use kadra_doc::{BlendMode, ColorRgba, ColorSpace, MediaFit, ShapeFill, ShapeStroke};
 use std::f64::consts::PI;
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +17,7 @@ use std::sync::{Arc, Mutex};
 /// alpha blending, and vector path rasterization without requiring a hardware GPU.
 pub struct CpuBackend {
     font_manager: Arc<Mutex<FontManager>>,
+    image_cache: Arc<Mutex<ImageCache>>,
     swash_cache: cosmic_text::SwashCache,
 }
 
@@ -37,6 +39,7 @@ impl Clone for CpuBackend {
     fn clone(&self) -> Self {
         Self {
             font_manager: Arc::clone(&self.font_manager),
+            image_cache: Arc::clone(&self.image_cache),
             swash_cache: cosmic_text::SwashCache::new(),
         }
     }
@@ -47,6 +50,7 @@ impl CpuBackend {
     pub fn new() -> Self {
         Self {
             font_manager: Arc::new(Mutex::new(FontManager::new())),
+            image_cache: Arc::new(Mutex::new(ImageCache::new())),
             swash_cache: cosmic_text::SwashCache::new(),
         }
     }
@@ -55,6 +59,7 @@ impl CpuBackend {
     pub fn with_font_manager(font_manager: Arc<Mutex<FontManager>>) -> Self {
         Self {
             font_manager,
+            image_cache: Arc::new(Mutex::new(ImageCache::new())),
             swash_cache: cosmic_text::SwashCache::new(),
         }
     }
@@ -62,6 +67,11 @@ impl CpuBackend {
     /// Returns a shared reference to the font manager used by this backend.
     pub fn font_manager(&self) -> Arc<Mutex<FontManager>> {
         Arc::clone(&self.font_manager)
+    }
+
+    /// Returns a shared reference to the decoded image cache used by this backend.
+    pub fn image_cache(&self) -> Arc<Mutex<ImageCache>> {
+        Arc::clone(&self.image_cache)
     }
 }
 
@@ -242,7 +252,7 @@ impl RenderBackend for CpuBackend {
                     alignment,
                     letter_spacing,
                     line_height,
-                    font_asset_id: _,
+                    font_asset_id,
                     transform,
                     opacity,
                     blend_mode,
@@ -255,11 +265,17 @@ impl RenderBackend for CpuBackend {
                         RenderError::RasterizationFailed(format!("FontManager lock poisoned: {e}"))
                     })?;
 
+                    let resolved_font = manager_guard.resolve_font(
+                        font_asset_id.as_ref(),
+                        font_family,
+                        *font_weight,
+                    );
+
                     let params = crate::text::TextShapingParams {
                         text,
-                        font_family,
+                        font_family: &resolved_font.family,
                         font_size: *font_size,
-                        font_weight: *font_weight,
+                        font_weight: resolved_font.weight,
                         alignment: *alignment,
                         letter_spacing: *letter_spacing,
                         line_height: *line_height,
@@ -364,34 +380,52 @@ impl RenderBackend for CpuBackend {
                 }
 
                 DrawCommand::DrawImage {
+                    asset_id,
+                    fit,
                     rect,
                     transform,
                     opacity,
                     blend_mode,
-                    ..
                 } => {
-                    // Bitmap asset image rendering placeholder for P4-01
-                    if rect.is_positive() {
-                        if let Some(path) = build_rect_path(rect) {
-                            let skia_transform = transform.to_tiny_skia_transform()?;
-                            let fill = ShapeFill::Solid {
-                                color: ColorRgba::rgba(120, 120, 140, 180),
-                            };
-                            let stroke = ShapeStroke {
-                                color: ColorRgba::rgba(80, 80, 100, 255),
-                                width: 2.0,
-                            };
-                            render_path(
-                                &mut pixmap,
-                                &path,
-                                &fill,
-                                Some(&stroke),
-                                skia_transform,
-                                *opacity,
-                                *blend_mode,
-                            );
-                            rendered_count += 1;
+                    if !rect.is_positive() {
+                        continue;
+                    }
+                    let skia_transform = transform.to_tiny_skia_transform()?;
+
+                    let cached: Option<DecodedImage> = {
+                        let guard =
+                            self.image_cache
+                                .lock()
+                                .map_err(|e| RenderError::BackendError {
+                                    backend: self.name(),
+                                    message: format!("ImageCache lock poisoned: {e}"),
+                                })?;
+                        match guard.get(asset_id.as_str()) {
+                            Some(CachedImageState::Loaded(img)) => Some(img.clone()),
+                            _ => None,
                         }
+                    };
+
+                    if let Some(img) = cached {
+                        render_decoded_image(
+                            &mut pixmap,
+                            &img,
+                            rect,
+                            *fit,
+                            skia_transform,
+                            *opacity,
+                            *blend_mode,
+                        );
+                        rendered_count += 1;
+                    } else {
+                        render_missing_image_placeholder(
+                            &mut pixmap,
+                            rect,
+                            skia_transform,
+                            *opacity,
+                            *blend_mode,
+                        );
+                        rendered_count += 1;
                     }
                 }
             }
@@ -617,6 +651,128 @@ fn blend_glyph_pixel(pixmap: &mut tiny_skia::Pixmap, x: u32, y: u32, r: u8, g: u
             out_a.min(255) as u8,
         ) {
             pixels[idx] = out_pixel;
+        }
+    }
+}
+
+fn render_decoded_image(
+    pixmap: &mut tiny_skia::Pixmap,
+    img: &DecodedImage,
+    rect: &Rect,
+    fit: MediaFit,
+    node_transform: tiny_skia::Transform,
+    opacity: f32,
+    blend_mode: BlendMode,
+) {
+    let img_w = img.width as f64;
+    let img_h = img.height as f64;
+    if img_w <= 0.0 || img_h <= 0.0 || !rect.is_positive() {
+        return;
+    }
+
+    let (scale_x, scale_y, needs_clip) = match fit {
+        MediaFit::Fill => (rect.width / img_w, rect.height / img_h, false),
+        MediaFit::Contain => {
+            let s = (rect.width / img_w).min(rect.height / img_h);
+            (s, s, false)
+        }
+        MediaFit::Cover => {
+            let s = (rect.width / img_w).max(rect.height / img_h);
+            (s, s, true)
+        }
+        MediaFit::None => (1.0, 1.0, true),
+    };
+
+    let drawn_w = img_w * scale_x;
+    let drawn_h = img_h * scale_y;
+    let offset_x = rect.x + (rect.width - drawn_w) * 0.5;
+    let offset_y = rect.y + (rect.height - drawn_h) * 0.5;
+
+    let fit_transform = tiny_skia::Transform::from_row(
+        scale_x as f32,
+        0.0,
+        0.0,
+        scale_y as f32,
+        offset_x as f32,
+        offset_y as f32,
+    );
+    let final_transform = node_transform.pre_concat(fit_transform);
+
+    let clip_mask = if needs_clip {
+        build_rect_path(rect).and_then(|path| {
+            let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height())?;
+            mask.fill_path(&path, tiny_skia::FillRule::Winding, true, node_transform);
+            Some(mask)
+        })
+    } else {
+        None
+    };
+
+    let paint = tiny_skia::PixmapPaint {
+        opacity: opacity.clamp(0.0, 1.0),
+        blend_mode: map_blend_mode(blend_mode),
+        quality: tiny_skia::FilterQuality::Bilinear,
+    };
+
+    pixmap.draw_pixmap(
+        0,
+        0,
+        img.pixmap.as_ref().as_ref(),
+        &paint,
+        final_transform,
+        clip_mask.as_ref(),
+    );
+}
+
+fn render_missing_image_placeholder(
+    pixmap: &mut tiny_skia::Pixmap,
+    rect: &Rect,
+    node_transform: tiny_skia::Transform,
+    opacity: f32,
+    blend_mode: BlendMode,
+) {
+    if let Some(path) = build_rect_path(rect) {
+        let fill = ShapeFill::Solid {
+            color: ColorRgba::rgba(58, 34, 38, 225),
+        };
+        let stroke = ShapeStroke {
+            color: ColorRgba::rgba(220, 76, 86, 255),
+            width: 3.0,
+        };
+        render_path(
+            pixmap,
+            &path,
+            &fill,
+            Some(&stroke),
+            node_transform,
+            opacity,
+            blend_mode,
+        );
+
+        // Draw diagonal X cross to make missing/corrupt image unmistakable.
+        let mut pb = tiny_skia::PathBuilder::new();
+        let x0 = rect.x as f32;
+        let y0 = rect.y as f32;
+        let x1 = (rect.x + rect.width) as f32;
+        let y1 = (rect.y + rect.height) as f32;
+        pb.move_to(x0, y0);
+        pb.line_to(x1, y1);
+        pb.move_to(x1, y0);
+        pb.line_to(x0, y1);
+        if let Some(cross_path) = pb.finish() {
+            let cross_stroke = ShapeStroke {
+                color: ColorRgba::rgba(220, 76, 86, 210),
+                width: 2.5,
+            };
+            render_path(
+                pixmap,
+                &cross_path,
+                &ShapeFill::None,
+                Some(&cross_stroke),
+                node_transform,
+                opacity,
+                blend_mode,
+            );
         }
     }
 }

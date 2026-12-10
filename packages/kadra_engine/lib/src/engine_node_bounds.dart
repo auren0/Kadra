@@ -6,6 +6,7 @@ final class EngineNodeBounds {
     this.parentId,
     required this.isVisible,
     required this.isLocked,
+    bool? effectiveLocked,
     required this.zIndex,
     required this.aabbX,
     required this.aabbY,
@@ -22,7 +23,7 @@ final class EngineNodeBounds {
     required this.centerX,
     required this.centerY,
     required this.rotationDeg,
-  });
+  }) : effectiveLocked = effectiveLocked ?? isLocked;
 
   /// Identifier of the target scene node.
   final String nodeId;
@@ -33,8 +34,14 @@ final class EngineNodeBounds {
   /// Whether the node is visible in the active timeline evaluation.
   final bool isVisible;
 
-  /// Whether the node is locked against interactive selection and transformation.
+  /// Whether the node itself has `is_locked = true`.
   final bool isLocked;
+
+  /// Computed effective lock state accounting for the node and all ancestor groups.
+  final bool effectiveLocked;
+
+  /// Whether the node is locked solely via an ancestor group (own `isLocked == false`).
+  bool get isLockedByAncestor => effectiveLocked && !isLocked;
 
   /// Layer sorting order index.
   final int zIndex;

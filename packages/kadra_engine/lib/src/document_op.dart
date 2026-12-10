@@ -52,8 +52,8 @@ sealed class DocumentOp {
   const factory DocumentOp.removeNode({
     required String sceneId,
     required String nodeId,
-    required int index,
-    required Map<String, dynamic> removedNode,
+    int? index,
+    Map<String, dynamic>? removedNode,
   }) = RemoveNodeOp;
 
   /// Updates visibility flag of a node.
@@ -112,13 +112,51 @@ sealed class DocumentOp {
     String? oldFit,
   }) = UpdateMediaFitOp;
 
-  /// Reorders a node in the scene's layer list.
+  /// Reorders a node in the scene's hierarchical layer stack.
   const factory DocumentOp.reorderNode({
     required String sceneId,
     required String nodeId,
     required int fromIndex,
     required int toIndex,
+    int? toSiblingIndex,
+    bool validateParent,
+    String? targetParentId,
+    bool validateTrack,
+    String? targetTrackId,
   }) = ReorderNodeOp;
+
+  /// Registers an asset entry in `project.assets` (idempotent if already registered).
+  const factory DocumentOp.registerAsset({
+    required Map<String, dynamic> asset,
+  }) = RegisterAssetOp;
+
+  /// Inserts a new scene / artboard page into the project.
+  const factory DocumentOp.addScene({
+    required Map<String, dynamic> scene,
+    int? index,
+  }) = AddSceneOp;
+
+  /// Duplicates an existing scene with fresh NodeIds and TrackIds.
+  const factory DocumentOp.duplicateScene({
+    required String sourceSceneId,
+    required String newSceneId,
+    String? newName,
+    int? index,
+  }) = DuplicateSceneOp;
+
+  /// Removes a scene / artboard page from the project.
+  const factory DocumentOp.removeScene({
+    required String sceneId,
+    int? index,
+    Map<String, dynamic>? removedScene,
+  }) = RemoveSceneOp;
+
+  /// Reorders a scene / artboard page in `project.scenes`.
+  const factory DocumentOp.reorderScene({
+    required String sceneId,
+    required int fromIndex,
+    required int toIndex,
+  }) = ReorderSceneOp;
 
   /// Groups multiple operations into a single atomic transaction.
   const factory DocumentOp.batch({required List<DocumentOp> operations}) =
@@ -244,22 +282,22 @@ final class RemoveNodeOp extends DocumentOp {
   const RemoveNodeOp({
     required this.sceneId,
     required this.nodeId,
-    required this.index,
-    required this.removedNode,
+    this.index,
+    this.removedNode,
   });
 
   final String sceneId;
   final String nodeId;
-  final int index;
-  final Map<String, dynamic> removedNode;
+  final int? index;
+  final Map<String, dynamic>? removedNode;
 
   @override
   Map<String, dynamic> toJson() => <String, dynamic>{
     'type': 'remove_node',
     'scene_id': sceneId,
     'node_id': nodeId,
-    'index': index,
-    'removed_node': removedNode,
+    if (index != null) 'index': index,
+    if (removedNode != null) 'removed_node': removedNode,
   };
 }
 
@@ -431,25 +469,132 @@ final class UpdateMediaFitOp extends DocumentOp {
   };
 }
 
-/// Operation reordering a node in a scene.
+/// Operation reordering a node in a scene's hierarchical layer stack.
 final class ReorderNodeOp extends DocumentOp {
   const ReorderNodeOp({
     required this.sceneId,
     required this.nodeId,
     required this.fromIndex,
     required this.toIndex,
+    this.toSiblingIndex,
+    this.validateParent = false,
+    this.targetParentId,
+    this.validateTrack = false,
+    this.targetTrackId,
   });
 
   final String sceneId;
   final String nodeId;
   final int fromIndex;
   final int toIndex;
+  final int? toSiblingIndex;
+  final bool validateParent;
+  final String? targetParentId;
+  final bool validateTrack;
+  final String? targetTrackId;
 
   @override
   Map<String, dynamic> toJson() => <String, dynamic>{
     'type': 'reorder_node',
     'scene_id': sceneId,
     'node_id': nodeId,
+    'from_index': fromIndex,
+    'to_index': toIndex,
+    if (toSiblingIndex != null) 'to_sibling_index': toSiblingIndex,
+    if (validateParent) 'validate_parent': true,
+    if (validateParent && targetParentId != null)
+      'target_parent_id': targetParentId,
+    if (validateTrack) 'validate_track': true,
+    if (validateTrack && targetTrackId != null)
+      'target_track_id': targetTrackId,
+  };
+}
+
+/// Operation registering an asset entry in `project.assets`.
+final class RegisterAssetOp extends DocumentOp {
+  const RegisterAssetOp({required this.asset});
+
+  final Map<String, dynamic> asset;
+
+  @override
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'type': 'register_asset',
+    'asset': asset,
+  };
+}
+
+/// Operation inserting a new scene / artboard page into the project.
+final class AddSceneOp extends DocumentOp {
+  const AddSceneOp({required this.scene, this.index});
+
+  final Map<String, dynamic> scene;
+  final int? index;
+
+  @override
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'type': 'add_scene',
+    'scene': scene,
+    if (index != null) 'index': index,
+  };
+}
+
+/// Operation duplicating an existing scene with fresh unique NodeIds.
+final class DuplicateSceneOp extends DocumentOp {
+  const DuplicateSceneOp({
+    required this.sourceSceneId,
+    required this.newSceneId,
+    this.newName,
+    this.index,
+  });
+
+  final String sourceSceneId;
+  final String newSceneId;
+  final String? newName;
+  final int? index;
+
+  @override
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'type': 'duplicate_scene',
+    'source_scene_id': sourceSceneId,
+    'new_scene_id': newSceneId,
+    if (newName != null) 'new_name': newName,
+    if (index != null) 'index': index,
+  };
+}
+
+/// Operation removing a scene / artboard page from the project.
+final class RemoveSceneOp extends DocumentOp {
+  const RemoveSceneOp({required this.sceneId, this.index, this.removedScene});
+
+  final String sceneId;
+  final int? index;
+  final Map<String, dynamic>? removedScene;
+
+  @override
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'type': 'remove_scene',
+    'scene_id': sceneId,
+    if (index != null) 'index': index,
+    if (removedScene != null) 'removed_scene': removedScene,
+  };
+}
+
+/// Operation reordering a scene / artboard page in `project.scenes`.
+final class ReorderSceneOp extends DocumentOp {
+  const ReorderSceneOp({
+    required this.sceneId,
+    required this.fromIndex,
+    required this.toIndex,
+  });
+
+  final String sceneId;
+  final int fromIndex;
+  final int toIndex;
+
+  @override
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'type': 'reorder_scene',
+    'scene_id': sceneId,
     'from_index': fromIndex,
     'to_index': toIndex,
   };

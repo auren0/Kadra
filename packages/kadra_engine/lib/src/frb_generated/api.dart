@@ -8,9 +8,9 @@ import 'lib.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `render_scene_internal`, `validate_dimensions`, `with_inner_mut`, `with_inner`, `with_processor_mut`, `with_processor`
+// These functions are ignored because they are not marked as `pub`: `now_epoch_ms`, `parse_project_mode`, `project_mode_to_string`, `render_scene_internal`, `validate_dimensions`, `with_inner_mut`, `with_inner`, `with_processor_mut`, `with_processor`, `with_store`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `InnerRenderSession`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
 
 /// Creates a new empty document session with canvas dimensions.
 Future<DocumentSession> createDocumentSession({
@@ -102,6 +102,17 @@ Future<RenderSession> openEmptyRenderSession({
   width: width,
   height: height,
 );
+
+/// Opens a persistent SQLite WAL project storage session in `storage_dir`.
+Future<ProjectStorageSession> openProjectStorageSession({
+  required String storageDir,
+}) => RustLib.instance.api.crateApiOpenProjectStorageSession(
+  storageDir: storageDir,
+);
+
+/// Opens an in-memory project storage session for tests.
+Future<ProjectStorageSession> openInMemoryProjectStorageSession() =>
+    RustLib.instance.api.crateApiOpenInMemoryProjectStorageSession();
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<AssetSession>>
 abstract class AssetSession implements RustOpaqueInterface {
@@ -231,6 +242,52 @@ abstract class DocumentSession implements RustOpaqueInterface {
   Future<void> updateGesture({required String opJson});
 }
 
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<ProjectStorageSession>>
+abstract class ProjectStorageSession implements RustOpaqueInterface {
+  /// Closes the session and releases SQLite resources.
+  Future<void> close();
+
+  /// Creates a new project with an initial editable scene and persists snapshot 0.
+  Future<FfiProjectMeta> createProject({
+    required String id,
+    required String title,
+    required int width,
+    required int height,
+    required String mode,
+  });
+
+  /// Deletes a project and all its snapshots/logs. Returns `true` if deleted.
+  Future<bool> deleteProject({required String id});
+
+  /// Retrieves metadata for a single project, or `None` if not found.
+  Future<FfiProjectMeta?> getProjectMeta({required String id});
+
+  /// Returns true if the session is closed.
+  Future<bool> isClosed();
+
+  /// Lists all persisted projects sorted by `updated_at_ms` descending.
+  Future<List<FfiProjectMeta>> listProjects();
+
+  /// Loads the latest persisted snapshot JSON of a project.
+  Future<String> loadProjectJson({required String id});
+
+  /// Opens or creates a SQLite WAL project repository inside `storage_dir`.
+  static Future<ProjectStorageSession> open({required String storageDir}) =>
+      RustLib.instance.api.crateApiProjectStorageSessionOpen(
+        storageDir: storageDir,
+      );
+
+  /// Opens an in-memory project store for isolated tests.
+  static Future<ProjectStorageSession> openInMemory() =>
+      RustLib.instance.api.crateApiProjectStorageSessionOpenInMemory();
+
+  /// Persists a new transactional snapshot of the project JSON.
+  ///
+  /// On validation or write failure, SQLite rolls back the transaction and the
+  /// previous saved snapshot remains intact.
+  Future<FfiProjectMeta> saveProjectJson({required String projectJson});
+}
+
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<RenderSession>>
 abstract class RenderSession implements RustOpaqueInterface {
   /// Closes the session and frees native renderer resources.
@@ -263,6 +320,14 @@ abstract class RenderSession implements RustOpaqueInterface {
   Future<List<FfiLoadedFont>> loadFont({
     required List<int> fontBytes,
     String? preferredId,
+  });
+
+  /// Loads and caches a single image asset from disk store, returning its pixel `(width, height)`.
+  Future<(int, int)> loadImageFromStore({
+    required String storePath,
+    required String assetId,
+    required String hash,
+    required String fileExtension,
   });
 
   /// Opens an empty design render session.
@@ -301,6 +366,9 @@ abstract class RenderSession implements RustOpaqueInterface {
 
   /// Synchronizes project font assets from disk store into the render session.
   Future<int> syncProjectFonts({required String storePath});
+
+  /// Synchronizes project image assets from disk store into the render session cache.
+  Future<int> syncProjectImages({required String storePath});
 
   /// Updates the document project model inside the session.
   Future<void> updateDocument({required String projectJson});
@@ -423,6 +491,54 @@ class FfiLoadedFont {
           isFallback == other.isFallback;
 }
 
+/// FFI-friendly project metadata summary from `kadra_storage`.
+class FfiProjectMeta {
+  final String id;
+  final String title;
+  final int width;
+  final int height;
+  final String mode;
+  final PlatformInt64 createdAtMs;
+  final PlatformInt64 updatedAtMs;
+  final BigInt snapshotCount;
+
+  const FfiProjectMeta({
+    required this.id,
+    required this.title,
+    required this.width,
+    required this.height,
+    required this.mode,
+    required this.createdAtMs,
+    required this.updatedAtMs,
+    required this.snapshotCount,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      title.hashCode ^
+      width.hashCode ^
+      height.hashCode ^
+      mode.hashCode ^
+      createdAtMs.hashCode ^
+      updatedAtMs.hashCode ^
+      snapshotCount.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiProjectMeta &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          title == other.title &&
+          width == other.width &&
+          height == other.height &&
+          mode == other.mode &&
+          createdAtMs == other.createdAtMs &&
+          updatedAtMs == other.updatedAtMs &&
+          snapshotCount == other.snapshotCount;
+}
+
 /// Output RGBA frame rendered from a Kadra scene or project.
 class FfiRenderFrame {
   final int width;
@@ -465,6 +581,7 @@ class SceneNodeBounds {
   final String? parentId;
   final bool isVisible;
   final bool isLocked;
+  final bool effectiveLocked;
   final int zIndex;
   final double aabbX;
   final double aabbY;
@@ -487,6 +604,7 @@ class SceneNodeBounds {
     this.parentId,
     required this.isVisible,
     required this.isLocked,
+    required this.effectiveLocked,
     required this.zIndex,
     required this.aabbX,
     required this.aabbY,
@@ -511,6 +629,7 @@ class SceneNodeBounds {
       parentId.hashCode ^
       isVisible.hashCode ^
       isLocked.hashCode ^
+      effectiveLocked.hashCode ^
       zIndex.hashCode ^
       aabbX.hashCode ^
       aabbY.hashCode ^
@@ -537,6 +656,7 @@ class SceneNodeBounds {
           parentId == other.parentId &&
           isVisible == other.isVisible &&
           isLocked == other.isLocked &&
+          effectiveLocked == other.effectiveLocked &&
           zIndex == other.zIndex &&
           aabbX == other.aabbX &&
           aabbY == other.aabbY &&

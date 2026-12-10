@@ -22,6 +22,7 @@ class CanvasOverlayPainter extends CustomPainter {
     required this.handleFillColor,
     this.handleSize = 8.0,
     this.rotateHandleDistance = 24.0,
+    this.isSelectionLocked = false,
   }) : super(repaint: controller);
 
   final CanvasViewportController controller;
@@ -34,6 +35,7 @@ class CanvasOverlayPainter extends CustomPainter {
   final Color handleFillColor;
   final double handleSize;
   final double rotateHandleDistance;
+  final bool isSelectionLocked;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -109,11 +111,18 @@ class CanvasOverlayPainter extends CustomPainter {
 
     // Selection border stroke
     final Paint borderPaint = Paint()
-      ..color = accentColor
+      ..color = isSelectionLocked
+          ? accentColor.withValues(alpha: 0.55)
+          : accentColor
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.5;
 
     canvas.drawRect(screenBox, borderPaint);
+
+    // Locked selections display only a non-interactive bounding outline (no resize/rotate handles).
+    if (isSelectionLocked) {
+      return;
+    }
 
     // Stem line connecting top-center to rotation handle
     final Offset tcScreen = controller.canvasToScreen(box.topCenter);
@@ -199,6 +208,7 @@ class CanvasOverlayPainter extends CustomPainter {
         oldDelegate.rotationDeg != rotationDeg ||
         oldDelegate.accentColor != accentColor ||
         oldDelegate.guideColor != guideColor ||
-        oldDelegate.handleFillColor != handleFillColor;
+        oldDelegate.handleFillColor != handleFillColor ||
+        oldDelegate.isSelectionLocked != isSelectionLocked;
   }
 }

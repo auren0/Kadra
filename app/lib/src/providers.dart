@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:kadra_design/kadra_design.dart';
 import 'package:kadra_engine/kadra_engine.dart';
 
+import 'projects/project_storage_path.dart';
 import 'settings/models/user_preferences.dart';
 import 'settings/settings_provider.dart';
 
@@ -26,7 +27,9 @@ class EngineStateNotifier extends Notifier<EngineState> {
   }
 
   Future<void> _bootstrap() async {
-    final EngineState bootstrapped = await bootstrapEngineGateway();
+    final EngineState bootstrapped = await bootstrapEngineGateway(
+      storageDir: defaultProjectStorageDir(),
+    );
     ref.onDispose(() {
       bootstrapped.gateway.dispose();
     });

@@ -184,9 +184,11 @@ graph TD
    - Заменяет непрозрачность узла.
 5. `UpdateText { scene_id, node_id, new_text, old_text }`:
    - Заменяет текст узла (с проверкой, что узел действительно является `TextNode`).
-6. `ReorderNode { scene_id, node_id, from_index, to_index }`:
-   - Перемещает узел в списке слоёв сцены.
-   - Инверсия: перемещение обратно из `to_index` в `from_index`.
+6. `ReorderNode { scene_id, node_id, from_index, to_index, to_sibling_index, validate_parent, target_parent_id, validate_track, target_track_id, new_z_index, old_z_index, new_children_ids }`:
+   - Переставляет узел в каноническом иерархическом порядке `Scene::composition_order_indices()` в рамках его родительской группы и трека (опциональные поля имеют `#[serde(default)]` для полной обратной совместимости).
+   - Отклоняет перенос между разными группами или треками, согласованно пересчитывает `z_index` и синхронизирует `GroupNode.children_ids`.
+   - Подавляет пустые перестановки (0 записей Undo при отсутствии изменения порядка).
+   - Инверсия: точно восстанавливает исходный индекс в `scene.nodes`, исходный `z_index` и исходный `children_ids`.
 7. `AddTrack { scene_id, track, index }` / `RemoveTrack { scene_id, track_id, index, removed_track }`:
    - Добавление и удаление дорожек таймлайна (с проверкой отсутствия узлов, привязанных к удаляемой дорожке).
 8. `RenameScene { scene_id, new_name, old_name }`:
@@ -224,8 +226,8 @@ graph TD
 1. **`begin_gesture(label)` / `begin_gesture_with_id(id, label)`**:
    - Инициализирует сессию `ActiveGesture`.
    - Защита от конфликтов: вызов любого другого изменения (`apply`, `undo`, `redo`, `clear_history` или повторного `begin_gesture`) во время активного жеста возвращает `Err(OpError::GestureInProgress)`.
-2. **`update_gesture_transform` / `update_gesture_opacity` / `update_gesture_text` / `update_gesture`**:
-   - При первом касании конкретного узла фиксирует его исходное состояние в `initial_transforms`, `initial_opacities` или `initial_texts`.
+2. **`update_gesture_transform` / `update_gesture_opacity` / `update_gesture_text` / `update_gesture_shape_style` / `update_gesture_text_style` / `update_gesture`**:
+   - При первом касании конкретного узла фиксирует его исходное состояние в `initial_transforms`, `initial_opacities`, `initial_texts`, `initial_shape_styles` или `initial_text_styles`.
    - Выполняет быструю локальную валидацию (например, отсутствие `NaN`/`Infinity` во входящих координатах) без вызова ресурсоёмкой глобальной валидации всего проекта.
    - Производит in-place мутацию узла для интерактивного предпросмотра.
    - **Промежуточные шаги не попадают в Undo-стек и не клонируют документ.**

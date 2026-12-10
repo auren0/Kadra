@@ -116,3 +116,12 @@ The text rendering subsystem is verified by 25 exhaustive tests in `rust/crates/
 23. `test_23_render_determinism` — Multiple independent runs produce byte-for-byte identical output.
 24. `test_24_document_immutability` — Rendering leaves document model completely untouched.
 25. `test_25_resource_cleanup` — Proper release of text buffers and caches.
+
+---
+
+## 6. P4-05 Stabilization Updates (Font Asset Identity Synchronization)
+
+- **Asset-ID First Resolution (`FontManager::resolve_font`):** Text shaping in `CpuBackend::DrawText`, `hit_test_with_fonts`, and `compute_scene_node_bounds_with_fonts` resolves fonts via `font_asset_id` first (falling back deterministically to family/builtin fallback with `asset_missing: true` if an asset is absent).
+- **RenderSession Bounds Accuracy:** `RenderSession::hit_test` and `RenderSession::get_scene_node_bounds` pass the session's live `FontManager` into text shaping so selection boxes and gizmos reflect loaded project fonts.
+- **Atomic UI Identity Updates:** `TypographyInspectorSection` lists only actually loaded `EngineLoadedFont` faces and available weights, updates `(fontFamily, fontWeight, fontAssetId)` atomically in 1 Undo entry, uses sentinel `TextNodeSnapshot.copyWith` to explicitly clear `fontAssetId: null` when switching to builtin fonts, and never deletes project fonts from `AssetStore` when unselected.
+- **Regression Coverage:** Covered by Rust tests 15–20 in `rust/crates/kadra_render/tests/p4_05_stabilization_tests.rs`, Flutter widget tests 9–11 & 24 in `app/test/p4_05_stabilization_test.dart`, and real Linux FFI integration test `Native FFI #3` in `packages/kadra_engine/test/p4_05_native_integration_test.dart`.

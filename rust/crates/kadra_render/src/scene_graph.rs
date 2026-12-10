@@ -8,12 +8,12 @@ use crate::types::RenderContext;
 use kadra_doc::{NodeId, NodeKind, Point2D, Scale2D, Scene, SceneNode, ShapeType, Track, TrackId};
 use std::collections::{HashMap, HashSet};
 
-/// Prepared node holding its resolved world transform, compounded opacity, and deterministic sort key.
+/// Prepared node holding its resolved world transform and compounded opacity,
+/// already ordered in canonical bottom-to-top composition order.
 struct PreparedNode<'a> {
     node: &'a SceneNode,
     transform: Affine2D,
     opacity: f32,
-    sort_key: (i32, usize, i32, usize),
 }
 
 /// Prepares and orders all active visual drawing commands from a `Scene`.
@@ -23,7 +23,7 @@ struct PreparedNode<'a> {
 /// - Track and node visibility settings.
 /// - Hierarchical parent-group transforms (scale, rotation, translation, anchor).
 /// - Hierarchical opacity compounding.
-/// - Deterministic painter's algorithm layer sorting by `(track_z_index, track_order, node_z_index, node_order)`.
+/// - Canonical deterministic hierarchical painter's order via [`Scene::composition_order_indices`].
 pub fn prepare_scene(
     scene: &Scene,
     context: &RenderContext,
@@ -38,13 +38,9 @@ pub fn prepare_scene(
     let time = context.options.time;
     let draw_invisible = context.options.draw_invisible_nodes;
 
-    // Index tracks for quick lookup: track_id -> (&Track, track_index)
-    let track_map: HashMap<&TrackId, (&Track, usize)> = scene
-        .tracks
-        .iter()
-        .enumerate()
-        .map(|(idx, trk)| (&trk.id, (trk, idx)))
-        .collect();
+    // Index tracks for quick visibility lookup
+    let track_map: HashMap<&TrackId, &Track> =
+        scene.tracks.iter().map(|trk| (&trk.id, trk)).collect();
 
     // Index nodes for hierarchical parent lookup: node_id -> (&SceneNode, node_index)
     let node_map: HashMap<&NodeId, (&SceneNode, usize)> = scene
@@ -63,7 +59,10 @@ pub fn prepare_scene(
 
     let mut prepared_nodes = Vec::new();
 
-    for (node_idx, node) in scene.nodes.iter().enumerate() {
+    // Traverse in canonical deterministic hierarchical composition order (bottom-to-top)
+    for node_idx in scene.composition_order_indices() {
+        let node = &scene.nodes[node_idx];
+
         // Audio nodes do not draw visual canvas pixels
         if matches!(node.kind, NodeKind::Audio(_)) {
             continue;
@@ -84,44 +83,33 @@ pub fn prepare_scene(
             continue;
         }
 
-        // Filter by track visibility and extract track sort info
-        let (track_z_index, track_idx) = if let Some(ref trk_id) = node.track_id {
-            if let Some((trk, idx)) = track_map.get(trk_id) {
+        // Filter by track visibility
+        if let Some(ref trk_id) = node.track_id {
+            if let Some(trk) = track_map.get(trk_id) {
                 if !trk.is_visible && !draw_invisible {
                     continue;
                 }
-                (trk.z_index, *idx)
-            } else {
-                (0, usize::MAX)
             }
-        } else {
-            (0, usize::MAX)
-        };
+        }
 
-        // Resolve hierarchical transformations and opacities by climbing parent chain
-        let (world_transform, world_opacity) =
-            resolve_hierarchy(node, &node_map, time, draw_invisible)?;
+        // Resolve hierarchical transformations, opacity, visibility, and lock by climbing parent chain
+        let resolved = resolve_hierarchy(node, &node_map, time, draw_invisible)?;
 
-        // If parent chain rendered this node invisible, skip
-        if world_opacity <= 0.0 && !draw_invisible {
+        // If parent chain rendered this node invisible, skip.
+        // Note: effective_locked intentionally does NOT affect visual rendering.
+        if (!resolved.effective_visible || resolved.world_opacity <= 0.0) && !draw_invisible {
             continue;
         }
 
         // Combine with global scale
-        let final_transform = global_scale.multiply(&world_transform);
-
-        let sort_key = (track_z_index, track_idx, node.z_index, node_idx);
+        let final_transform = global_scale.multiply(&resolved.world_transform);
 
         prepared_nodes.push(PreparedNode {
             node,
             transform: final_transform,
-            opacity: world_opacity as f32,
-            sort_key,
+            opacity: resolved.world_opacity as f32,
         });
     }
-
-    // Deterministic sorting (Painter's algorithm: lower z-index / track drawn first)
-    prepared_nodes.sort_by_key(|n| n.sort_key);
 
     // Convert prepared nodes into low-level draw commands
     for prep in prepared_nodes {
@@ -229,20 +217,69 @@ pub fn prepare_scene(
     Ok(commands)
 }
 
-/// Climbs up the parent hierarchy to compute the net world transform and opacity for a node.
+/// Resolved hierarchical state of a node after climbing all ancestors up to the root.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedHierarchy {
+    /// Compounded world affine transformation (`root * ... * parent * node`).
+    pub world_transform: Affine2D,
+    /// Compounded effective opacity (`root * ... * parent * node`).
+    pub world_opacity: f64,
+    /// Effective visibility (`node.is_visible` and every ancestor `is_visible`).
+    pub effective_visible: bool,
+    /// Effective lock state (`node.is_locked` or any ancestor `is_locked`).
+    pub effective_locked: bool,
+}
+
+/// Computes whether a node is effectively locked by checking itself and every ancestor
+/// along its `parent_id` chain, with cycle protection against malformed hierarchies.
+pub fn is_node_effectively_locked(
+    node: &SceneNode,
+    node_map: &HashMap<&NodeId, (&SceneNode, usize)>,
+) -> bool {
+    if node.is_locked {
+        return true;
+    }
+
+    let mut visited = HashSet::new();
+    visited.insert(&node.id);
+    let mut current = node;
+
+    while let Some(ref parent_id) = current.parent_id {
+        if !visited.insert(parent_id) {
+            // Cycle detected; stop traversal safely
+            break;
+        }
+        if let Some((parent, _)) = node_map.get(parent_id) {
+            if parent.is_locked {
+                return true;
+            }
+            current = parent;
+        } else {
+            break;
+        }
+    }
+
+    false
+}
+
+/// Climbs up the parent hierarchy to compute the net world transform, opacity,
+/// effective visibility, and effective lock state for a node.
+///
+/// Uses a visited set to guarantee termination even on malformed cyclic hierarchies.
 pub(crate) fn resolve_hierarchy(
     node: &SceneNode,
     node_map: &HashMap<&NodeId, (&SceneNode, usize)>,
     time: kadra_doc::TimeMicros,
     draw_invisible: bool,
-) -> Result<(Affine2D, f64), RenderError> {
+) -> Result<ResolvedHierarchy, RenderError> {
     let mut chain = Vec::new();
     let mut visited = HashSet::new();
+    visited.insert(&node.id);
     let mut current = node;
 
     // Collect chain from current node to root parent
     while let Some(ref parent_id) = current.parent_id {
-        if !visited.insert(&current.id) {
+        if !visited.insert(parent_id) {
             // Cycle detected, break to prevent infinite loop
             break;
         }
@@ -257,12 +294,21 @@ pub(crate) fn resolve_hierarchy(
     // Evaluate root-to-leaf:
     // Net transform = Parent_root * ... * Parent_1 * Node
     // Net opacity = Opacity_root * ... * Opacity_node
+    // Effective lock = any ancestor locked || node.is_locked
     let mut net_transform = Affine2D::IDENTITY;
     let mut net_opacity = 1.0;
+    let mut effective_visible = node.is_visible;
+    let mut effective_locked = node.is_locked;
 
     for ancestor in chain.into_iter().rev() {
-        if !ancestor.is_visible && !draw_invisible {
-            net_opacity = 0.0;
+        if !ancestor.is_visible {
+            effective_visible = false;
+            if !draw_invisible {
+                net_opacity = 0.0;
+            }
+        }
+        if ancestor.is_locked {
+            effective_locked = true;
         }
         let t_ancestor = evaluate_local_transform(ancestor, time)?;
         let op_ancestor = evaluate_animatable(&ancestor.opacity, time, 1.0).clamp(0.0, 1.0);
@@ -277,7 +323,12 @@ pub(crate) fn resolve_hierarchy(
     let final_transform = net_transform.multiply(&t_node);
     let final_opacity = (net_opacity * op_node).clamp(0.0, 1.0);
 
-    Ok((final_transform, final_opacity))
+    Ok(ResolvedHierarchy {
+        world_transform: final_transform,
+        world_opacity: final_opacity,
+        effective_visible,
+        effective_locked,
+    })
 }
 
 /// Evaluates a node's local transform matrix at a given timestamp.

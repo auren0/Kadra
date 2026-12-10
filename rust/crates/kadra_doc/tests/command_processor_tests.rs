@@ -197,12 +197,7 @@ fn test_op_5_reorder_layers_undo() {
     let node_to_move = NodeId::new(&initial_ids[0]);
 
     // Move first node (index 0) to end (index 3)
-    let op = DocumentOp::ReorderNode {
-        scene_id: scene_id.clone(),
-        node_id: node_to_move.clone(),
-        from_index: 0,
-        to_index: 3,
-    };
+    let op = DocumentOp::reorder_node(scene_id.clone(), node_to_move.clone(), 0, 3);
     assert!(processor.apply(op).is_ok());
     assert_eq!(processor.project().scenes[0].nodes[3].id, node_to_move);
 

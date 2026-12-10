@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
@@ -13,6 +14,13 @@ enum _DragMode { none, marquee, move, resize, rotate }
 /// High-level interaction controller coordinating selection, marquee dragging,
 /// interactive gizmo manipulation (resize / rotate / move), smart snapping,
 /// and bidirectional communication with [EngineDocumentSession] and [EngineRenderSession].
+///
+/// Enforces:
+/// - Hierarchical effective lock (`EngineNodeBounds.effectiveLocked`) across
+///   hit-testing, marquee selection, gizmos, move, resize, and rotate.
+/// - Strict asynchronous ordering (`beginGesture` -> `updateGesture` -> `commitGesture`)
+///   via a serialized operation queue with latest-pointer coalescing, cancellation guards,
+///   and automatic FFI error recovery.
 class CanvasInteractionController extends ChangeNotifier {
   CanvasInteractionController({
     required this.documentSession,
@@ -21,6 +29,7 @@ class CanvasInteractionController extends ChangeNotifier {
     required this.selectionModel,
     this.sceneId,
     this.onFrameRequested,
+    this.onDocumentMutated,
   }) {
     selectionModel.addListener(_onSelectionChanged);
     refreshBounds();
@@ -30,8 +39,22 @@ class CanvasInteractionController extends ChangeNotifier {
   final EngineRenderSession renderSession;
   final CanvasViewportController viewportController;
   final CanvasSelectionModel selectionModel;
-  final String? sceneId;
+  String? sceneId;
   final VoidCallback? onFrameRequested;
+  final VoidCallback? onDocumentMutated;
+
+  /// Updates the active scene ID without touching Undo/Redo history and refreshes bounds.
+  void setSceneId(String? nextSceneId) {
+    if (sceneId == nextSceneId) return;
+    sceneId = nextSceneId;
+    _marqueeBox = null;
+    _activeSnapGuides = const <SnapGuideLine>[];
+    _hoveredHandle = null;
+    if (isTransformGestureActive) {
+      unawaited(cancelActiveGesture());
+    }
+    unawaited(refreshBounds());
+  }
 
   final SmartSnappingComputer snappingComputer = const SmartSnappingComputer();
 
@@ -62,10 +85,48 @@ class CanvasInteractionController extends ChangeNotifier {
 
   bool _isRendering = false;
   bool _renderPending = false;
+  int _renderSeq = 0;
   bool _disposed = false;
 
+  // Serialized async gesture queue & generation tracking
+  bool _drainingQueue = false;
+  final List<Future<void> Function()> _pendingTasks =
+      <Future<void> Function()>[];
+  final List<Completer<void>> _drainWaiters = <Completer<void>>[];
+  int _gestureGeneration = 0;
+  bool _rustGestureOpen = false;
+  Offset? _pendingMoveCanvasPt;
+  bool _moveFlushScheduled = false;
+
+  /// Returns true if any currently selected visual node is unlocked (`!effectiveLocked`).
+  bool get hasUnlockedSelectedNodes {
+    if (!selectionModel.hasSelection || _sceneNodeBounds.isEmpty) {
+      return false;
+    }
+    return _sceneNodeBounds.any(
+      (EngineNodeBounds b) =>
+          selectionModel.isSelected(b.nodeId) && !b.effectiveLocked,
+    );
+  }
+
+  /// Returns true when there is an active selection whose visual bounds are all effectively locked.
+  bool get isSelectionLocked {
+    if (!selectionModel.hasSelection) return false;
+    final List<EngineNodeBounds> selected = _sceneNodeBounds
+        .where((EngineNodeBounds b) => selectionModel.isSelected(b.nodeId))
+        .toList();
+    if (selected.isEmpty) return false;
+    return selected.every((EngineNodeBounds b) => b.effectiveLocked);
+  }
+
+  /// Whether a transform gesture (move/resize/rotate) is currently active.
+  bool get isTransformGestureActive =>
+      _dragMode == _DragMode.move ||
+      _dragMode == _DragMode.resize ||
+      _dragMode == _DragMode.rotate;
+
   MouseCursor get currentCursor {
-    if (_hoveredHandle != null) {
+    if (_hoveredHandle != null && !isSelectionLocked) {
       return _hoveredHandle!.cursor;
     }
     if (_dragMode == _DragMode.move) {
@@ -74,17 +135,107 @@ class CanvasInteractionController extends ChangeNotifier {
     return SystemMouseCursors.basic;
   }
 
+  Future<T?> _enqueue<T>(Future<T> Function() action) {
+    final Completer<T?> completer = Completer<T?>();
+
+    Future<void> runTask() async {
+      if (_disposed || documentSession.isClosed) {
+        if (!completer.isCompleted) completer.complete(null);
+        return;
+      }
+      try {
+        final T result = await action();
+        if (!completer.isCompleted) completer.complete(result);
+      } catch (_) {
+        if (!completer.isCompleted) completer.complete(null);
+      }
+    }
+
+    _pendingTasks.add(runTask);
+    if (!_drainingQueue) {
+      unawaited(_drainQueue());
+    }
+    return completer.future;
+  }
+
+  Future<void> _drainQueue() async {
+    if (_drainingQueue) return;
+    _drainingQueue = true;
+    try {
+      while (_pendingTasks.isNotEmpty) {
+        final Future<void> Function() next = _pendingTasks.removeAt(0);
+        await next();
+      }
+    } finally {
+      _drainingQueue = false;
+      final List<Completer<void>> waiters = List<Completer<void>>.from(
+        _drainWaiters,
+      );
+      _drainWaiters.clear();
+      for (final Completer<void> waiter in waiters) {
+        if (!waiter.isCompleted) {
+          waiter.complete();
+        }
+      }
+    }
+  }
+
+  /// Waits for all queued gesture operations to finish.
+  Future<void> flushPendingGestures() {
+    if (!_drainingQueue && _pendingTasks.isEmpty) {
+      return Future<void>.value();
+    }
+    final Completer<void> waiter = Completer<void>();
+    _drainWaiters.add(waiter);
+    return waiter.future;
+  }
+
   void _onSelectionChanged() {
     _updateSelectionBoundingBox();
+    if (isSelectionLocked) {
+      _hoveredHandle = null;
+    }
     notifyListeners();
   }
 
   /// Refreshes node bounds from the active document session.
+  ///
+  /// If a transform gesture is active and any transformed node became effectively
+  /// locked (e.g. locked via LayerTreePanel), the active gesture is safely cancelled.
   Future<void> refreshBounds() async {
-    if (_disposed) return;
+    if (_disposed || documentSession.isClosed) return;
     try {
-      _sceneNodeBounds = await documentSession.getNodeBounds(sceneId: sceneId);
+      List<EngineNodeBounds> fetched = const <EngineNodeBounds>[];
+      if (!renderSession.isClosed) {
+        try {
+          fetched = await renderSession.getNodeBounds(sceneId: sceneId);
+        } catch (_) {}
+      }
+      if (fetched.isEmpty) {
+        fetched = await documentSession.getNodeBounds(sceneId: sceneId);
+      }
+      _sceneNodeBounds = fetched;
+      if (_disposed) return;
+
+      // If an active transform gesture targets a node that is now effectively locked, cancel safely.
+      if (isTransformGestureActive && _initialTransforms.isNotEmpty) {
+        final Map<String, EngineNodeBounds> byId = <String, EngineNodeBounds>{
+          for (final EngineNodeBounds b in _sceneNodeBounds) b.nodeId: b,
+        };
+        final bool anyLockedNow = _initialTransforms.keys.any((String id) {
+          final EngineNodeBounds? b = byId[id];
+          return b == null || b.effectiveLocked;
+        });
+        if (anyLockedNow) {
+          await cancelActiveGesture();
+          return;
+        }
+      }
+
       _updateSelectionBoundingBox();
+      if (isSelectionLocked) {
+        _hoveredHandle = null;
+      }
       if (!_disposed) {
         notifyListeners();
       }
@@ -98,7 +249,7 @@ class CanvasInteractionController extends ChangeNotifier {
     }
 
     final List<EngineNodeBounds> selectedBounds = _sceneNodeBounds
-        .where((n) => selectionModel.isSelected(n.nodeId))
+        .where((EngineNodeBounds n) => selectionModel.isSelected(n.nodeId))
         .toList();
 
     if (selectedBounds.isEmpty) {
@@ -123,12 +274,16 @@ class CanvasInteractionController extends ChangeNotifier {
   }
 
   /// Hit-tests gizmo handles at a screen location.
+  ///
+  /// Returns `null` when all selected nodes are effectively locked.
   TransformHandle? hitTestHandle(
     Offset screenPoint, {
     double hitRadius = 12.0,
     double rotateDistance = 24.0,
   }) {
-    if (_selectionBoundingBox == null || _selectionBoundingBox!.isEmpty) {
+    if (_selectionBoundingBox == null ||
+        _selectionBoundingBox!.isEmpty ||
+        isSelectionLocked) {
       return null;
     }
 
@@ -167,46 +322,88 @@ class CanvasInteractionController extends ChangeNotifier {
 
   /// Handles pointer down event starting click selection, marquee, or transform gesture.
   Future<void> onPointerDown(Offset screenPosition) async {
+    if (_disposed || documentSession.isClosed) return;
+
     final Offset canvasPt = viewportController.screenToCanvas(screenPosition);
     _startCanvasPoint = canvasPt;
 
-    // 1. Check if a transform handle was struck
+    // 1. Check if a transform handle was struck (disabled when selection is effectively locked)
     final TransformHandle? handle = hitTestHandle(screenPosition);
-    if (handle != null) {
+    if (handle != null && hasUnlockedSelectedNodes) {
       _activeHandle = handle;
       _initialSelectionBox = _selectionBoundingBox;
-      await _captureInitialTransforms();
-
-      if (handle == TransformHandle.rotate) {
-        _dragMode = _DragMode.rotate;
-        await documentSession.beginGesture('Rotate Node(s)');
-      } else {
-        _dragMode = _DragMode.resize;
-        await documentSession.beginGesture('Resize Node(s)');
+      _captureInitialTransforms();
+      if (_initialTransforms.isEmpty) {
+        _activeHandle = null;
+        return;
       }
+
+      final _DragMode targetMode = handle == TransformHandle.rotate
+          ? _DragMode.rotate
+          : _DragMode.resize;
+      final String label = handle == TransformHandle.rotate
+          ? 'Rotate Node(s)'
+          : 'Resize Node(s)';
+
+      _dragMode = targetMode;
+      final int gen = ++_gestureGeneration;
       notifyListeners();
+
+      await _enqueue(() async {
+        if (gen != _gestureGeneration ||
+            _disposed ||
+            documentSession.isClosed) {
+          return;
+        }
+        await _openRustGestureSafe(label, gen);
+      });
       return;
     }
 
     // 2. Check if pointer struck inside existing selection box
     if (_selectionBoundingBox != null &&
         _selectionBoundingBox!.contains(canvasPt)) {
-      _dragMode = _DragMode.move;
-      _initialSelectionBox = _selectionBoundingBox;
-      await _captureInitialTransforms();
-      await documentSession.beginGesture('Move Node(s)');
-      notifyListeners();
-      return;
+      if (hasUnlockedSelectedNodes) {
+        _initialSelectionBox = _selectionBoundingBox;
+        _captureInitialTransforms();
+        if (_initialTransforms.isNotEmpty) {
+          _dragMode = _DragMode.move;
+          final int gen = ++_gestureGeneration;
+          notifyListeners();
+
+          await _enqueue(() async {
+            if (gen != _gestureGeneration ||
+                _disposed ||
+                documentSession.isClosed) {
+              return;
+            }
+            await _openRustGestureSafe('Move Node(s)', gen);
+          });
+          return;
+        }
+      } else {
+        // Selected object(s) are effectively locked: never start a move gesture!
+        return;
+      }
     }
 
-    // 3. Hit-test canvas scene nodes
+    // 3. Hit-test canvas scene nodes (Rust / Fake hitTest already excludes effectively locked nodes)
     final String? hitNodeId = await documentSession.hitTest(
       sceneId: sceneId,
       x: canvasPt.dx,
       y: canvasPt.dy,
     );
+    if (_disposed || documentSession.isClosed) return;
 
     if (hitNodeId != null) {
+      // Double-check effective lock in cached bounds as defense-in-depth
+      final bool hitIsLocked = _sceneNodeBounds.any(
+        (EngineNodeBounds b) => b.nodeId == hitNodeId && b.effectiveLocked,
+      );
+      if (hitIsLocked) {
+        return;
+      }
+
       if (isShiftPressed) {
         selectionModel.toggleSelection(hitNodeId);
       } else {
@@ -216,11 +413,25 @@ class CanvasInteractionController extends ChangeNotifier {
       }
       _updateSelectionBoundingBox();
       _initialSelectionBox = _selectionBoundingBox;
-      await _captureInitialTransforms();
+      _captureInitialTransforms();
+
+      if (_initialTransforms.isEmpty) {
+        notifyListeners();
+        return;
+      }
 
       _dragMode = _DragMode.move;
-      await documentSession.beginGesture('Move Node(s)');
+      final int gen = ++_gestureGeneration;
       notifyListeners();
+
+      await _enqueue(() async {
+        if (gen != _gestureGeneration ||
+            _disposed ||
+            documentSession.isClosed) {
+          return;
+        }
+        await _openRustGestureSafe('Move Node(s)', gen);
+      });
       return;
     }
 
@@ -234,8 +445,33 @@ class CanvasInteractionController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> _openRustGestureSafe(String label, int gen) async {
+    try {
+      if (await documentSession.isGestureActive()) {
+        await documentSession.cancelGesture();
+      }
+      await documentSession.beginGesture(label);
+      if (gen == _gestureGeneration && !_disposed) {
+        _rustGestureOpen = true;
+      } else {
+        // Gesture was cancelled before beginGesture resolved
+        await documentSession.cancelGesture();
+        _rustGestureOpen = false;
+      }
+    } catch (_) {
+      _rustGestureOpen = false;
+      if (gen == _gestureGeneration && !_disposed) {
+        _dragMode = _DragMode.none;
+        _activeHandle = null;
+        _pendingMoveCanvasPt = null;
+        notifyListeners();
+      }
+    }
+  }
+
   /// Handles continuous pointer move updates.
   Future<void> onPointerMove(Offset screenPosition) async {
+    if (_disposed || documentSession.isClosed) return;
     if (_dragMode == _DragMode.none) {
       onPointerHover(screenPosition);
       return;
@@ -245,25 +481,54 @@ class CanvasInteractionController extends ChangeNotifier {
       screenPosition,
     );
 
-    switch (_dragMode) {
-      case _DragMode.marquee:
-        _updateMarquee(currentCanvasPt);
-        break;
+    if (_dragMode == _DragMode.marquee) {
+      _updateMarquee(currentCanvasPt);
+      return;
+    }
 
-      case _DragMode.move:
-        await _updateMove(currentCanvasPt);
-        break;
+    final int gen = _gestureGeneration;
+    final _DragMode mode = _dragMode;
+    _pendingMoveCanvasPt = currentCanvasPt;
 
-      case _DragMode.resize:
-        await _updateResize(currentCanvasPt);
-        break;
+    if (_moveFlushScheduled) {
+      return;
+    }
+    _moveFlushScheduled = true;
 
-      case _DragMode.rotate:
-        await _updateRotate(currentCanvasPt);
-        break;
+    await _enqueue(() async {
+      _moveFlushScheduled = false;
+      if (gen != _gestureGeneration ||
+          _disposed ||
+          documentSession.isClosed ||
+          !_rustGestureOpen) {
+        _pendingMoveCanvasPt = null;
+        return;
+      }
+      final Offset? pt = _pendingMoveCanvasPt;
+      _pendingMoveCanvasPt = null;
+      if (pt == null) return;
+      await _applyTransformUpdate(mode, pt);
+    });
+  }
 
-      case _DragMode.none:
-        break;
+  Future<void> _applyTransformUpdate(
+    _DragMode mode,
+    Offset currentCanvasPt,
+  ) async {
+    try {
+      switch (mode) {
+        case _DragMode.move:
+          await _updateMove(currentCanvasPt);
+        case _DragMode.resize:
+          await _updateResize(currentCanvasPt);
+        case _DragMode.rotate:
+          await _updateRotate(currentCanvasPt);
+        case _DragMode.marquee:
+        case _DragMode.none:
+          break;
+      }
+    } catch (_) {
+      await _recoverFromFfiError();
     }
   }
 
@@ -272,7 +537,7 @@ class CanvasInteractionController extends ChangeNotifier {
 
     final Set<String> matching = <String>{};
     for (final EngineNodeBounds node in _sceneNodeBounds) {
-      if (!node.isVisible || node.isLocked) continue;
+      if (!node.isVisible || node.effectiveLocked) continue;
       if (node.intersectsAabb(
         left: _marqueeBox!.left,
         top: _marqueeBox!.top,
@@ -300,7 +565,7 @@ class CanvasInteractionController extends ChangeNotifier {
         Size(renderSession.width.toDouble(), renderSession.height.toDouble());
 
     final List<EngineNodeBounds> otherNodes = _sceneNodeBounds
-        .where((n) => !selectionModel.isSelected(n.nodeId))
+        .where((EngineNodeBounds n) => !selectionModel.isSelected(n.nodeId))
         .toList();
 
     final SnapResult snapResult = snappingComputer.computeSnap(
@@ -314,10 +579,11 @@ class CanvasInteractionController extends ChangeNotifier {
     final Offset effectiveDelta = rawDelta + snapResult.snappedDelta;
     _activeSnapGuides = snapResult.activeGuides;
 
-    // Apply incremental transform updates to all selected nodes
-    for (final String nodeId in selectionModel.selectedNodeIds) {
-      final _InitialNodeTransform? init = _initialTransforms[nodeId];
-      if (init == null) continue;
+    // Apply incremental transform updates ONLY to unlocked selected nodes
+    for (final MapEntry<String, _InitialNodeTransform> entry
+        in _initialTransforms.entries) {
+      final String nodeId = entry.key;
+      final _InitialNodeTransform init = entry.value;
 
       final double newX = init.x + effectiveDelta.dx;
       final double newY = init.y + effectiveDelta.dy;
@@ -344,7 +610,9 @@ class CanvasInteractionController extends ChangeNotifier {
 
     _selectionBoundingBox = _initialSelectionBox!.shift(effectiveDelta);
     _scheduleRender();
-    notifyListeners();
+    if (!_disposed) {
+      notifyListeners();
+    }
   }
 
   Future<void> _updateResize(Offset currentCanvasPt) async {
@@ -362,31 +630,23 @@ class CanvasInteractionController extends ChangeNotifier {
       case TransformHandle.topLeft:
         newLeft += delta.dx;
         newTop += delta.dy;
-        break;
       case TransformHandle.topCenter:
         newTop += delta.dy;
-        break;
       case TransformHandle.topRight:
         newRight += delta.dx;
         newTop += delta.dy;
-        break;
       case TransformHandle.centerRight:
         newRight += delta.dx;
-        break;
       case TransformHandle.bottomRight:
         newRight += delta.dx;
         newBottom += delta.dy;
-        break;
       case TransformHandle.bottomCenter:
         newBottom += delta.dy;
-        break;
       case TransformHandle.bottomLeft:
         newLeft += delta.dx;
         newBottom += delta.dy;
-        break;
       case TransformHandle.centerLeft:
         newLeft += delta.dx;
-        break;
       case TransformHandle.rotate:
         return;
     }
@@ -428,9 +688,10 @@ class CanvasInteractionController extends ChangeNotifier {
     final double scaleX = newWidth / math.max(1.0, initBox.width);
     final double scaleY = newHeight / math.max(1.0, initBox.height);
 
-    for (final String nodeId in selectionModel.selectedNodeIds) {
-      final _InitialNodeTransform? init = _initialTransforms[nodeId];
-      if (init == null) continue;
+    for (final MapEntry<String, _InitialNodeTransform> entry
+        in _initialTransforms.entries) {
+      final String nodeId = entry.key;
+      final _InitialNodeTransform init = entry.value;
 
       final double relX = (init.x - initBox.left) * scaleX;
       final double relY = (init.y - initBox.top) * scaleY;
@@ -460,7 +721,9 @@ class CanvasInteractionController extends ChangeNotifier {
 
     _selectionBoundingBox = Rect.fromLTWH(newLeft, newTop, newWidth, newHeight);
     _scheduleRender();
-    notifyListeners();
+    if (!_disposed) {
+      notifyListeners();
+    }
   }
 
   Future<void> _updateRotate(Offset currentCanvasPt) async {
@@ -475,13 +738,13 @@ class CanvasInteractionController extends ChangeNotifier {
     double deltaAngleDeg = (currentAngle - startAngle) * 180.0 / math.pi;
 
     if (isShiftPressed) {
-      // Snap rotation to 15-degree increments when Shift is held
       deltaAngleDeg = (deltaAngleDeg / 15.0).round() * 15.0;
     }
 
-    for (final String nodeId in selectionModel.selectedNodeIds) {
-      final _InitialNodeTransform? init = _initialTransforms[nodeId];
-      if (init == null) continue;
+    for (final MapEntry<String, _InitialNodeTransform> entry
+        in _initialTransforms.entries) {
+      final String nodeId = entry.key;
+      final _InitialNodeTransform init = entry.value;
 
       double newRot = (init.rotationDeg + deltaAngleDeg) % 360.0;
       if (newRot > 180.0) newRot -= 360.0;
@@ -508,7 +771,9 @@ class CanvasInteractionController extends ChangeNotifier {
     }
 
     _scheduleRender();
-    notifyListeners();
+    if (!_disposed) {
+      notifyListeners();
+    }
   }
 
   /// Handles pointer up event committing the active gesture into a single undo step.
@@ -516,6 +781,7 @@ class CanvasInteractionController extends ChangeNotifier {
     if (_dragMode == _DragMode.none) return;
 
     final _DragMode mode = _dragMode;
+    final int gen = _gestureGeneration;
     _dragMode = _DragMode.none;
     _activeHandle = null;
     _marqueeBox = null;
@@ -524,35 +790,101 @@ class CanvasInteractionController extends ChangeNotifier {
     if (mode == _DragMode.move ||
         mode == _DragMode.resize ||
         mode == _DragMode.rotate) {
-      await documentSession.commitGesture();
-      await refreshBounds();
-      _scheduleRender();
+      await _enqueue(() async {
+        if (gen != _gestureGeneration ||
+            _disposed ||
+            documentSession.isClosed) {
+          return;
+        }
+        try {
+          // Ensure final coalesced pointer position is applied before commit
+          final Offset? pendingPt = _pendingMoveCanvasPt;
+          _pendingMoveCanvasPt = null;
+          _moveFlushScheduled = false;
+          if (pendingPt != null && _rustGestureOpen) {
+            await _applyTransformUpdate(mode, pendingPt);
+          }
+
+          if (_rustGestureOpen) {
+            await documentSession.commitGesture();
+            _rustGestureOpen = false;
+          }
+          await refreshBounds();
+          _scheduleRender();
+          onDocumentMutated?.call();
+        } catch (_) {
+          await _recoverFromFfiError();
+        }
+      });
     }
 
-    notifyListeners();
-  }
-
-  /// Cancels active continuous gesture restoring initial entity states (e.g. on Escape).
-  Future<void> cancelActiveGesture() async {
-    if (_dragMode == _DragMode.move ||
-        _dragMode == _DragMode.resize ||
-        _dragMode == _DragMode.rotate) {
-      _dragMode = _DragMode.none;
-      _activeHandle = null;
-      _marqueeBox = null;
-      _activeSnapGuides = const <SnapGuideLine>[];
-
-      await documentSession.cancelGesture();
-      await refreshBounds();
-      _scheduleRender();
+    if (!_disposed) {
       notifyListeners();
     }
   }
 
-  Future<void> _captureInitialTransforms() async {
+  /// Cancels active continuous gesture restoring initial entity states (e.g. on Escape
+  /// or when a selected node becomes locked).
+  Future<void> cancelActiveGesture() async {
+    final bool wasTransform = isTransformGestureActive || _rustGestureOpen;
+    _dragMode = _DragMode.none;
+    _activeHandle = null;
+    _marqueeBox = null;
+    _activeSnapGuides = const <SnapGuideLine>[];
+    _pendingMoveCanvasPt = null;
+    _moveFlushScheduled = false;
+    // Invalidate all in-flight updates for the cancelled gesture synchronously
+    _gestureGeneration++;
+
+    if (!wasTransform) {
+      if (!_disposed) notifyListeners();
+      return;
+    }
+
+    await _enqueue(() async {
+      if (_disposed || documentSession.isClosed) return;
+      try {
+        if (_rustGestureOpen || await documentSession.isGestureActive()) {
+          await documentSession.cancelGesture();
+        }
+      } catch (_) {
+      } finally {
+        _rustGestureOpen = false;
+      }
+      await refreshBounds();
+      _scheduleRender();
+      onDocumentMutated?.call();
+    });
+
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  Future<void> _recoverFromFfiError() async {
+    _dragMode = _DragMode.none;
+    _activeHandle = null;
+    _pendingMoveCanvasPt = null;
+    _moveFlushScheduled = false;
+    _gestureGeneration++;
+    try {
+      if (!documentSession.isClosed &&
+          (_rustGestureOpen || await documentSession.isGestureActive())) {
+        await documentSession.cancelGesture();
+      }
+    } catch (_) {
+    } finally {
+      _rustGestureOpen = false;
+    }
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  void _captureInitialTransforms() {
     _initialTransforms.clear();
     for (final EngineNodeBounds b in _sceneNodeBounds) {
-      if (selectionModel.isSelected(b.nodeId)) {
+      if (selectionModel.isSelected(b.nodeId) && !b.effectiveLocked) {
         _initialTransforms[b.nodeId] = _InitialNodeTransform(
           x: b.aabbX,
           y: b.aabbY,
@@ -569,6 +901,9 @@ class CanvasInteractionController extends ChangeNotifier {
   }
 
   void _scheduleRender() {
+    if (_disposed || documentSession.isClosed || renderSession.isClosed) {
+      return;
+    }
     if (_isRendering) {
       _renderPending = true;
       return;
@@ -578,9 +913,19 @@ class CanvasInteractionController extends ChangeNotifier {
   }
 
   Future<void> _doRender() async {
+    final int seq = ++_renderSeq;
     try {
+      if (_disposed || documentSession.isClosed || renderSession.isClosed) {
+        return;
+      }
       final String json = await documentSession.getJson();
+      if (_disposed || seq != _renderSeq || renderSession.isClosed) {
+        return;
+      }
       await renderSession.updateDocument(json);
+      if (_disposed || seq != _renderSeq) {
+        return;
+      }
       onFrameRequested?.call();
     } catch (_) {
     } finally {
@@ -621,6 +966,12 @@ class CanvasInteractionController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _gestureGeneration++;
+    _pendingMoveCanvasPt = null;
+    if (_rustGestureOpen && !documentSession.isClosed) {
+      _rustGestureOpen = false;
+      unawaited(documentSession.cancelGesture().catchError((Object _) {}));
+    }
     selectionModel.removeListener(_onSelectionChanged);
     super.dispose();
   }

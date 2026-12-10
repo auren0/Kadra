@@ -70,3 +70,13 @@ cd /home/auren/Projects/kadra/rust && cargo check --workspace && cargo test --wo
 - **Never claim a test passed without running it:** Always record actual command outputs in `DEVELOPMENT_STATUS.md`.
 - **Accessibility & Multi-Input First:** Every custom control must use `AppPressable` (or `FocusableActionDetector` + `Semantics`), provide a `semanticLabel` when icon-only, support keyboard navigation (`Tab`, `Enter`, `Space`), and respect `AppTheme.of(context).density.minHitTarget`.
 - **License Hygiene:** Before adding any dependency to `pubspec.yaml` or `Cargo.toml`, check its license and add it to `docs/THIRD_PARTY_LICENSES.md`.
+
+---
+
+## 5. Token-Saving Rules for Agents
+
+- Never read `build/`, `target/`, `.dart_tool/`, or generated files (`*.g.dart`, `frb_generated.*`) unless debugging codegen.
+- Search with `rg -n` first; read only targeted line ranges (`StartLine`/`EndLine`), not whole large files.
+- Keep replies concise: summarize diffs, file paths, and command outcomes instead of quoting docs or large code blocks.
+- Run targeted tests while iterating (`flutter test <file>` / `cargo test -p <crate>`); run the full verification checklist once before handoff.
+- Avoid spawning subagents for single-file lookups or small tasks.

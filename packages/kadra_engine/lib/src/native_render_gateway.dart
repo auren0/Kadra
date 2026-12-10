@@ -117,6 +117,7 @@ final class NativeRenderSession implements EngineRenderSession {
               parentId: b.parentId,
               isVisible: b.isVisible,
               isLocked: b.isLocked,
+              effectiveLocked: b.effectiveLocked,
               zIndex: b.zIndex,
               aabbX: b.aabbX,
               aabbY: b.aabbY,
@@ -256,6 +257,47 @@ final class NativeRenderSession implements EngineRenderSession {
   }
 
   @override
+  Future<int> syncProjectImages({required String assetStoreRoot}) async {
+    _checkNotClosed();
+    try {
+      return await raw.syncProjectImages(storePath: assetStoreRoot);
+    } on Object catch (e) {
+      if (e is RenderException) rethrow;
+      final String msg = e.toString();
+      if (msg.contains('closed') || _closed) {
+        throw const RenderSessionClosedException();
+      }
+      throw RenderException(msg);
+    }
+  }
+
+  @override
+  Future<({int width, int height})?> loadImageFromStore({
+    required String assetStoreRoot,
+    required String assetId,
+    required String hash,
+    required String fileExtension,
+  }) async {
+    _checkNotClosed();
+    try {
+      final (int, int) dims = await raw.loadImageFromStore(
+        storePath: assetStoreRoot,
+        assetId: assetId,
+        hash: hash,
+        fileExtension: fileExtension,
+      );
+      return (width: dims.$1, height: dims.$2);
+    } on Object catch (e) {
+      if (e is RenderException) rethrow;
+      final String msg = e.toString();
+      if (msg.contains('closed') || _closed) {
+        throw const RenderSessionClosedException();
+      }
+      throw RenderException(msg);
+    }
+  }
+
+  @override
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
@@ -269,24 +311,26 @@ final class NativeRenderSession implements EngineRenderSession {
 
 /// Native (FFI) implementation of [RenderGateway] communicating with Rust `kadra_render`.
 final class NativeRenderGateway implements RenderGateway {
-  NativeRenderGateway._();
+  NativeRenderGateway();
 
-  static final NativeRenderGateway instance = NativeRenderGateway._();
+  static final NativeRenderGateway instance = NativeRenderGateway();
   static bool _initialized = false;
   static int _sessionCounter = 0;
   bool _disposed = false;
 
   static Future<void> _ensureInit({ExternalLibrary? externalLibrary}) async {
-    if (!_initialized) {
-      final ExternalLibrary? resolved =
-          externalLibrary ?? findDefaultKadraCoreLibrary();
-      if (resolved != null) {
-        await RustLib.init(externalLibrary: resolved);
-      } else {
-        await RustLib.init();
-      }
+    if (_initialized || RustLib.instance.initialized) {
       _initialized = true;
+      return;
     }
+    final ExternalLibrary? resolved =
+        externalLibrary ?? findDefaultKadraCoreLibrary();
+    if (resolved != null) {
+      await RustLib.init(externalLibrary: resolved);
+    } else {
+      await RustLib.init();
+    }
+    _initialized = true;
   }
 
   /// Creates and initializes a [NativeRenderGateway].
@@ -294,7 +338,7 @@ final class NativeRenderGateway implements RenderGateway {
     ExternalLibrary? externalLibrary,
   }) async {
     await _ensureInit(externalLibrary: externalLibrary);
-    return NativeRenderGateway._();
+    return NativeRenderGateway();
   }
 
   void _checkNotDisposed() {

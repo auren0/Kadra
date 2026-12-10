@@ -6,12 +6,21 @@ import 'package:kadra_engine/kadra_engine.dart';
 import '../providers.dart';
 import 'in_memory_project_repository.dart';
 import 'models/project_summary.dart';
+import 'native_storage_project_repository.dart';
 import 'project_repository.dart';
 
 /// Provider for the abstract [ProjectRepository].
-/// Overridable in tests with custom or empty in-memory repository.
+///
+/// Uses [NativeStorageProjectRepository] backed by SQLite WAL (`kadra_storage`)
+/// whenever the active [EngineGateway] supports [ProjectStorageGateway].
+/// Falls back to [InMemoryProjectRepository] on Web, degraded mode, and tests.
 final Provider<ProjectRepository> projectRepositoryProvider =
     Provider<ProjectRepository>((Ref ref) {
+      final EngineGateway gateway = ref.watch(engineGatewayProvider);
+      final ProjectStorageGateway? storage = gateway.projectStorageGateway;
+      if (storage != null) {
+        return NativeStorageProjectRepository(storage: storage);
+      }
       return InMemoryProjectRepository();
     });
 
@@ -52,21 +61,6 @@ class ProjectsListNotifier extends AsyncNotifier<List<ProjectSummary>> {
       height: height,
       mode: mode,
     );
-
-    // If active engine gateway supports DocumentGateway, initialize a session
-    final EngineGateway gateway = ref.read(engineGatewayProvider);
-    if (gateway is DocumentGateway) {
-      try {
-        await (gateway as DocumentGateway).createDocument(
-          id: newProject.id,
-          title: newProject.title,
-          width: newProject.width,
-          height: newProject.height,
-        );
-      } catch (_) {
-        // Degraded or unsupported gateways gracefully handle session creation
-      }
-    }
 
     ref.invalidateSelf();
     await future;

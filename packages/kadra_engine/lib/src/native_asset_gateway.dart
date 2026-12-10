@@ -19,7 +19,7 @@ final class NativeAssetGateway implements AssetGateway {
   bool _disposed = false;
 
   static Future<void> _ensureInit({ExternalLibrary? externalLibrary}) async {
-    if (!_initialized) {
+    if (!_initialized && !RustLib.instance.initialized) {
       final ExternalLibrary? resolved =
           externalLibrary ?? findDefaultKadraCoreLibrary();
       if (resolved != null) {
@@ -27,8 +27,8 @@ final class NativeAssetGateway implements AssetGateway {
       } else {
         await RustLib.init();
       }
-      _initialized = true;
     }
+    _initialized = true;
   }
 
   /// Creates and opens a native asset gateway backed by `storageDir`.

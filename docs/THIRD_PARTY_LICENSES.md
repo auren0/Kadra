@@ -22,6 +22,7 @@ license compatible with free multi-platform distribution.
 | `hex` | 0.4.3 | MIT OR Apache-2.0 | Hexadecimal hash encoding in `kadra_storage` |
 | `thiserror` / `thiserror-impl` | 2.0.21 | MIT OR Apache-2.0 | Ergonomic typed error derivation in `kadra_storage` and `kadra_render` |
 | `tiny-skia` / `tiny-skia-path` | 0.12.0 | BSD-3-Clause | Pure-Rust software 2D rasterizer in `kadra_render` |
+| `image` (features: `png`, `jpeg`) | 0.25.x | MIT OR Apache-2.0 | PNG & JPEG image decoding and dimension probing in `kadra_render` |
 | `cosmic-text` (with `swash`) | 0.19.0 | MIT OR Apache-2.0 | Deterministic text shaping, BiDi, ligatures, line breaking in `kadra_render` |
 | `swash` | 0.2.10 | MIT OR Apache-2.0 | Font rasterization and glyph positioning in `kadra_render` |
 | `fontdb` | 0.23.0 | MIT | In-memory font face database and metadata indexing in `kadra_render` |

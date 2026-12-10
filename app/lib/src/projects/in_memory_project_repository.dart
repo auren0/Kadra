@@ -16,7 +16,11 @@ class InMemoryProjectRepository implements ProjectRepository {
        _recoverableProject = initialRecoverableProject;
 
   final List<ProjectSummary> _projects;
+  final Map<String, String> _projectJsonById = <String, String>{};
   ProjectSummary? _recoverableProject;
+
+  @override
+  bool get isPersistent => false;
 
   static List<ProjectSummary> _defaultProjects() {
     final DateTime now = DateTime.now();
@@ -89,6 +93,7 @@ class InMemoryProjectRepository implements ProjectRepository {
   @override
   Future<void> deleteProject(String id) async {
     _projects.removeWhere((p) => p.id == id);
+    _projectJsonById.remove(id);
   }
 
   @override
@@ -98,6 +103,25 @@ class InMemoryProjectRepository implements ProjectRepository {
     } catch (_) {
       return null;
     }
+  }
+
+  @override
+  Future<String?> loadProjectJson(String id) async {
+    return _projectJsonById[id];
+  }
+
+  @override
+  Future<ProjectSummary> saveProjectJson(String id, String projectJson) async {
+    _projectJsonById[id] = projectJson;
+    final int idx = _projects.indexWhere((ProjectSummary p) => p.id == id);
+    if (idx >= 0) {
+      final ProjectSummary updated = _projects[idx].copyWith(
+        updatedAt: DateTime.now(),
+      );
+      _projects[idx] = updated;
+      return updated;
+    }
+    throw StateError('Project "$id" not found in memory repository');
   }
 
   @override

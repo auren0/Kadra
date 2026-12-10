@@ -8,7 +8,7 @@ use kadra_doc::project::Project;
 use kadra_storage::AssetStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Embedded default OFL-1.1 / Apache-2.0 font files guaranteeing deterministic out-of-the-box rendering.
@@ -34,10 +34,29 @@ pub struct LoadedFontInfo {
     pub is_fallback: bool,
 }
 
+/// Resolved concrete font identity selected by [`FontManager::resolve_font`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedFont {
+    /// Concrete family name to pass into `cosmic-text`.
+    pub family: String,
+    /// Concrete available weight selected for shaping.
+    pub weight: u16,
+    /// Stable font identifier (`id`) of the resolved face, if registered.
+    pub font_id: Option<String>,
+    /// True if the resolved font is an embedded fallback.
+    pub is_fallback: bool,
+    /// True if a `font_asset_id` was requested on the node but was not loaded/available.
+    pub asset_missing: bool,
+}
+
 /// Manages font databases, typeface caches, deduplication, and AssetStore synchronization.
 pub struct FontManager {
     font_system: FontSystem,
-    loaded_fonts: HashMap<String, LoadedFontInfo>,
+    /// Maps stable font ID (e.g. `builtin-noto-sans` or project `AssetId`) -> loaded face records.
+    fonts_by_id: HashMap<String, Vec<LoadedFontInfo>>,
+    /// Maps content SHA-256 hash -> canonical parsed face metadata for deduplication without re-parsing.
+    faces_by_hash: HashMap<String, Vec<LoadedFontInfo>>,
+    /// Maps lowercased family name -> registered font IDs (deduplicated).
     family_to_ids: HashMap<String, Vec<String>>,
     default_family: String,
 }
@@ -58,7 +77,8 @@ impl FontManager {
 
         let mut manager = Self {
             font_system,
-            loaded_fonts: HashMap::new(),
+            fonts_by_id: HashMap::new(),
+            faces_by_hash: HashMap::new(),
             family_to_ids: HashMap::new(),
             default_family: "Noto Sans".to_string(),
         };
@@ -73,6 +93,13 @@ impl FontManager {
         );
 
         manager
+    }
+
+    fn register_family_alias(&mut self, family: &str, font_id: &str) {
+        let entry = self.family_to_ids.entry(family.to_lowercase()).or_default();
+        if !entry.iter().any(|existing| existing == font_id) {
+            entry.push(font_id.to_string());
+        }
     }
 
     fn load_embedded(
@@ -118,15 +145,12 @@ impl FontManager {
                 is_fallback,
             };
 
-            self.loaded_fonts.insert(id.to_string(), info.clone());
-            self.loaded_fonts.insert(hash.clone(), info.clone());
-            self.family_to_ids
-                .entry(family.to_lowercase())
-                .or_default()
-                .push(id.to_string());
-
+            self.register_family_alias(&family, id);
             infos.push(info);
         }
+
+        self.fonts_by_id.insert(id.to_string(), infos.clone());
+        self.faces_by_hash.insert(hash, infos.clone());
 
         Ok(infos)
     }
@@ -153,30 +177,155 @@ impl FontManager {
 
     /// Returns `true` if a font matching the provided ID, SHA-256 hash, or family name is loaded.
     pub fn has_font(&self, id_or_hash_or_family: &str) -> bool {
-        if self.loaded_fonts.contains_key(id_or_hash_or_family) {
+        if self.fonts_by_id.contains_key(id_or_hash_or_family) {
+            return true;
+        }
+        if self.faces_by_hash.contains_key(id_or_hash_or_family) {
             return true;
         }
         self.family_to_ids
             .contains_key(&id_or_hash_or_family.to_lowercase())
     }
 
-    /// Returns all registered fonts currently loaded in memory.
-    pub fn list_loaded_fonts(&self) -> Vec<LoadedFontInfo> {
-        let mut seen = std::collections::HashSet::new();
-        let mut list = Vec::new();
+    /// Returns loaded face records registered under an exact font ID (asset ID or builtin ID).
+    pub fn get_fonts_by_id(&self, id: &str) -> Option<&[LoadedFontInfo]> {
+        self.fonts_by_id.get(id).map(Vec::as_slice)
+    }
 
-        for info in self.loaded_fonts.values() {
-            if seen.insert(&info.sha256_hash) {
-                list.push(info.clone());
+    /// Resolves the concrete font family and weight for a `TextNode`, prioritizing
+    /// explicit `font_asset_id` identity over raw family name, and falling back
+    /// gracefully when a referenced font asset is missing.
+    pub fn resolve_font(
+        &self,
+        font_asset_id: Option<&AssetId>,
+        requested_family: &str,
+        requested_weight: u16,
+    ) -> ResolvedFont {
+        // 1. Explicit project font asset identity takes precedence
+        if let Some(asset_id) = font_asset_id {
+            if let Some(faces) = self.fonts_by_id.get(asset_id.as_str()) {
+                if let Some(best) = pick_closest_weight(faces, requested_weight) {
+                    return ResolvedFont {
+                        family: best.family.clone(),
+                        weight: best.weight,
+                        font_id: Some(best.id.clone()),
+                        is_fallback: best.is_fallback,
+                        asset_missing: false,
+                    };
+                }
+            }
+
+            // Referenced font asset is missing: fall back safely without failing
+            let fallback = self.resolve_by_family_or_default(requested_family, requested_weight);
+            return ResolvedFont {
+                family: fallback.family,
+                weight: fallback.weight,
+                font_id: fallback.font_id,
+                is_fallback: true,
+                asset_missing: true,
+            };
+        }
+
+        // 2. Builtin / family-based resolution (font_asset_id is None)
+        self.resolve_by_family_or_default(requested_family, requested_weight)
+    }
+
+    fn resolve_by_family_or_default(
+        &self,
+        requested_family: &str,
+        requested_weight: u16,
+    ) -> ResolvedFont {
+        if let Some(ids) = self.family_to_ids.get(&requested_family.to_lowercase()) {
+            // Collect faces for this family, preferring builtin fallbacks when font_asset_id is None
+            let mut builtin_faces = Vec::new();
+            let mut all_faces = Vec::new();
+            for id in ids {
+                if let Some(faces) = self.fonts_by_id.get(id) {
+                    for f in faces {
+                        if f.is_fallback {
+                            builtin_faces.push(f.clone());
+                        }
+                        all_faces.push(f.clone());
+                    }
+                }
+            }
+            let pool = if !builtin_faces.is_empty() {
+                &builtin_faces
+            } else {
+                &all_faces
+            };
+            if let Some(best) = pick_closest_weight(pool, requested_weight) {
+                return ResolvedFont {
+                    family: best.family.clone(),
+                    weight: best.weight,
+                    font_id: Some(best.id.clone()),
+                    is_fallback: best.is_fallback,
+                    asset_missing: false,
+                };
             }
         }
 
-        list.sort_by(|a, b| a.family.cmp(&b.family));
+        // Default fallback family
+        if let Some(ids) = self.family_to_ids.get(&self.default_family.to_lowercase()) {
+            let mut faces = Vec::new();
+            for id in ids {
+                if let Some(list) = self.fonts_by_id.get(id) {
+                    faces.extend(list.iter().cloned());
+                }
+            }
+            if let Some(best) = pick_closest_weight(&faces, requested_weight) {
+                return ResolvedFont {
+                    family: best.family.clone(),
+                    weight: best.weight,
+                    font_id: Some(best.id.clone()),
+                    is_fallback: true,
+                    asset_missing: false,
+                };
+            }
+        }
+
+        ResolvedFont {
+            family: self.default_family.clone(),
+            weight: requested_weight,
+            font_id: None,
+            is_fallback: true,
+            asset_missing: false,
+        }
+    }
+
+    /// Returns all registered font faces currently loaded in memory in deterministic order,
+    /// deduplicated by `(sha256_hash, weight, style)` (preferring explicit project asset entries
+    /// over builtin fallbacks when hashes collide).
+    pub fn list_loaded_fonts(&self) -> Vec<LoadedFontInfo> {
+        let mut all: Vec<LoadedFontInfo> = self
+            .fonts_by_id
+            .values()
+            .flat_map(|faces| faces.iter().cloned())
+            .collect();
+
+        // Sort deterministically first so deduplication always selects the same canonical entry
+        all.sort_by(|a, b| {
+            a.family
+                .cmp(&b.family)
+                .then_with(|| a.weight.cmp(&b.weight))
+                .then_with(|| a.is_fallback.cmp(&b.is_fallback))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let mut seen: HashSet<(String, u16, String)> = HashSet::new();
+        let mut list = Vec::new();
+        for info in all {
+            let key = (info.sha256_hash.clone(), info.weight, info.style.clone());
+            if seen.insert(key) {
+                list.push(info);
+            }
+        }
+
         list
     }
 
     /// Loads font data from memory bytes, validating magic bytes, computing SHA-256,
-    /// and deduplicating identical files.
+    /// and deduplicating fontdb parsing for identical files while preserving distinct `preferred_id`s.
     pub fn load_font_data(
         &mut self,
         preferred_id: Option<&str>,
@@ -207,12 +356,18 @@ impl FontManager {
         let hash = hex::encode(Sha256::digest(&data));
         let font_id = preferred_id.unwrap_or(&hash).to_string();
 
-        // 3. Deduplication check: if hash is already loaded, reuse existing entry
-        if let Some(existing) = self.loaded_fonts.get(&hash) {
-            let mut info = existing.clone();
-            info.id = font_id.clone();
-            self.loaded_fonts.insert(font_id, info.clone());
-            return Ok(vec![info]);
+        // 3. Deduplication check: if hash is already parsed in fontdb, reuse metadata under new ID
+        if let Some(existing_faces) = self.faces_by_hash.get(&hash).cloned() {
+            let mut aliased = Vec::with_capacity(existing_faces.len());
+            for existing in existing_faces {
+                let mut info = existing;
+                info.id = font_id.clone();
+                info.is_fallback = false;
+                self.register_family_alias(&info.family, &font_id);
+                aliased.push(info);
+            }
+            self.fonts_by_id.insert(font_id, aliased.clone());
+            return Ok(aliased);
         }
 
         let byte_len = data.len();
@@ -252,15 +407,12 @@ impl FontManager {
                 is_fallback: false,
             };
 
-            self.loaded_fonts.insert(font_id.clone(), info.clone());
-            self.loaded_fonts.insert(hash.clone(), info.clone());
-            self.family_to_ids
-                .entry(family.to_lowercase())
-                .or_default()
-                .push(font_id.clone());
-
+            self.register_family_alias(&family, &font_id);
             infos.push(info);
         }
+
+        self.fonts_by_id.insert(font_id, infos.clone());
+        self.faces_by_hash.insert(hash, infos.clone());
 
         Ok(infos)
     }
@@ -318,14 +470,20 @@ impl FontManager {
 
         for asset in &project.assets {
             if asset.kind == AssetKind::Font {
-                if self.has_font(asset.id.as_str()) {
+                if self.fonts_by_id.contains_key(asset.id.as_str()) {
                     continue;
                 }
-                if let Some(existing) = self.loaded_fonts.get(&asset.hash).cloned() {
-                    let mut info = existing;
-                    info.id = asset.id.as_str().to_string();
-                    self.loaded_fonts
-                        .insert(asset.id.as_str().to_string(), info);
+                if let Some(existing_faces) = self.faces_by_hash.get(&asset.hash).cloned() {
+                    let mut aliased = Vec::with_capacity(existing_faces.len());
+                    for existing in existing_faces {
+                        let mut info = existing;
+                        info.id = asset.id.as_str().to_string();
+                        info.is_fallback = false;
+                        self.register_family_alias(&info.family, asset.id.as_str());
+                        aliased.push(info);
+                    }
+                    self.fonts_by_id
+                        .insert(asset.id.as_str().to_string(), aliased);
                     synced_count += 1;
                     continue;
                 }
@@ -338,14 +496,26 @@ impl FontManager {
                 ) {
                     Ok(_) => synced_count += 1,
                     Err(TextError::AssetMissing(id)) => {
-                        // Log warning or record missing asset; do not abort other assets
+                        // Missing font asset is non-fatal; renderer falls back cleanly
                         eprintln!("Warning: Font asset {id} missing from asset store on reload");
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        // Corrupt or unreadable font asset must not crash project loading
+                        eprintln!(
+                            "Warning: Font asset {} failed to load on reload ({e}); using fallback",
+                            asset.id
+                        );
+                    }
                 }
             }
         }
 
         Ok(synced_count)
     }
+}
+
+fn pick_closest_weight(faces: &[LoadedFontInfo], requested_weight: u16) -> Option<&LoadedFontInfo> {
+    faces
+        .iter()
+        .min_by_key(|f| (f.weight.abs_diff(requested_weight), f.weight))
 }

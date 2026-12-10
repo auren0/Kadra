@@ -17,7 +17,9 @@ import 'native_asset_gateway.dart';
 import 'native_document_session.dart';
 import 'native_library_loader_io.dart'
     if (dart.library.js_interop) 'native_library_loader_web.dart';
+import 'native_project_storage_gateway.dart';
 import 'native_render_gateway.dart';
+import 'project_storage_gateway.dart';
 import 'render_gateway.dart';
 
 /// Alias for [NativeEngineGateway] matching the nomenclature in ROADMAP.md.
@@ -25,13 +27,23 @@ typedef RustEngineGateway = NativeEngineGateway;
 
 /// Native (FFI) implementation of [EngineGateway] powered by flutter_rust_bridge.
 final class NativeEngineGateway
-    implements EngineGateway, DocumentGateway, AssetGateway, RenderGateway {
+    implements
+        EngineGateway,
+        DocumentGateway,
+        AssetGateway,
+        RenderGateway,
+        ProjectStorageGateway {
   NativeEngineGateway._([this._storageDir = '']);
 
   static bool _initialized = false;
   final String _storageDir;
+
+  /// Root directory for SQLite project storage (`<storageDir>/kadra.db`) and
+  /// content-addressed assets (`<storageDir>/assets/`).
+  String get storageDir => _storageDir;
   NativeAssetGateway? _assetGateway;
-  final NativeRenderGateway _renderGateway = NativeRenderGateway.instance;
+  NativeProjectStorageGateway? _projectStorageGateway;
+  final NativeRenderGateway _renderGateway = NativeRenderGateway();
   int _jobCounter = 0;
   bool _disposed = false;
 
@@ -43,7 +55,7 @@ final class NativeEngineGateway
     ExternalLibrary? externalLibrary,
     String storageDir = '',
   }) async {
-    if (!_initialized) {
+    if (!_initialized && !RustLib.instance.initialized) {
       final ExternalLibrary? resolved =
           externalLibrary ?? findDefaultKadraCoreLibrary();
       if (resolved != null) {
@@ -51,8 +63,8 @@ final class NativeEngineGateway
       } else {
         await RustLib.init();
       }
-      _initialized = true;
     }
+    _initialized = true;
     return NativeEngineGateway._(storageDir);
   }
 
@@ -276,9 +288,71 @@ final class NativeEngineGateway
     );
   }
 
+  Future<NativeProjectStorageGateway> _ensureProjectStorageGateway() async {
+    _checkNotDisposed();
+    return _projectStorageGateway ??= await NativeProjectStorageGateway.open(
+      storageDir: _storageDir,
+    );
+  }
+
+  @override
+  Future<List<StoredProjectMeta>> listStoredProjects() async {
+    final NativeProjectStorageGateway gateway =
+        await _ensureProjectStorageGateway();
+    return gateway.listStoredProjects();
+  }
+
+  @override
+  Future<StoredProjectMeta> createStoredProject({
+    required String id,
+    required String title,
+    required int width,
+    required int height,
+    required String mode,
+  }) async {
+    final NativeProjectStorageGateway gateway =
+        await _ensureProjectStorageGateway();
+    return gateway.createStoredProject(
+      id: id,
+      title: title,
+      width: width,
+      height: height,
+      mode: mode,
+    );
+  }
+
+  @override
+  Future<StoredProjectMeta?> getStoredProjectMeta(String id) async {
+    final NativeProjectStorageGateway gateway =
+        await _ensureProjectStorageGateway();
+    return gateway.getStoredProjectMeta(id);
+  }
+
+  @override
+  Future<String> loadProjectJson(String id) async {
+    final NativeProjectStorageGateway gateway =
+        await _ensureProjectStorageGateway();
+    return gateway.loadProjectJson(id);
+  }
+
+  @override
+  Future<StoredProjectMeta> saveProjectJson(String projectJson) async {
+    final NativeProjectStorageGateway gateway =
+        await _ensureProjectStorageGateway();
+    return gateway.saveProjectJson(projectJson);
+  }
+
+  @override
+  Future<bool> deleteStoredProject(String id) async {
+    final NativeProjectStorageGateway gateway =
+        await _ensureProjectStorageGateway();
+    return gateway.deleteStoredProject(id);
+  }
+
   @override
   Future<void> dispose() async {
     _disposed = true;
+    await _projectStorageGateway?.dispose();
     await _assetGateway?.dispose();
     await _renderGateway.dispose();
   }

@@ -12,6 +12,7 @@ class LayerRowItem extends StatelessWidget {
     required this.isSelected,
     this.isPrimary = false,
     this.depth = 0,
+    this.isEffectivelyLocked,
     required this.onTap,
     this.onShiftTap,
     required this.onToggleVisibility,
@@ -31,6 +32,15 @@ class LayerRowItem extends StatelessWidget {
 
   /// Indentation depth for nested groups (0 = root level).
   final int depth;
+
+  /// Optional effective lock override accounting for ancestor groups.
+  final bool? isEffectivelyLocked;
+
+  /// Resolved effective lock state accounting for ancestor groups.
+  bool get effectiveLocked => isEffectivelyLocked ?? node.isLocked;
+
+  /// True when the layer is locked solely via an ancestor group.
+  bool get isLockedByAncestor => effectiveLocked && !node.isLocked;
 
   /// Callback when row is clicked.
   final VoidCallback onTap;
@@ -144,7 +154,27 @@ class LayerRowItem extends StatelessWidget {
                       ),
                     ),
 
-                    // Lock Toggle Button
+                    // Inherited Lock Indicator (when locked by an ancestor group)
+                    if (isLockedByAncestor)
+                      Semantics(
+                        label: 'Inherited lock on layer ${node.name}',
+                        child: Container(
+                          key: ValueKey<String>(
+                            'layer-inherited-lock-${node.id}',
+                          ),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: AppSpacing.xxs,
+                            vertical: 2,
+                          ),
+                          child: AppIcon(
+                            AppIcons.locked,
+                            size: AppIconSize.sm,
+                            color: colors.warning.withValues(alpha: 0.65),
+                          ),
+                        ),
+                      ),
+
+                    // Lock Toggle Button (controls this node's own isLocked flag)
                     AppPressable(
                       onPressed: onToggleLock,
                       semanticLabel: node.isLocked

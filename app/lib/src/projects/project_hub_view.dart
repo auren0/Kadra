@@ -88,6 +88,9 @@ class _ProjectHubViewState extends ConsumerState<ProjectHubView> {
     );
     final AsyncValue<EngineInfo> engine = ref.watch(engineInfoProvider);
     final EngineStatus engineStatus = ref.watch(engineStatusProvider);
+    final bool isPersistentStorage = ref.watch(
+      projectRepositoryProvider.select((repo) => repo.isPersistent),
+    );
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(AppSpacing.xl),
@@ -172,6 +175,38 @@ class _ProjectHubViewState extends ConsumerState<ProjectHubView> {
             ),
           ),
           const SizedBox(height: AppSpacing.lg),
+
+          // Non-persistent storage notice (Web or in-memory fallback)
+          if (!isPersistentStorage) ...<Widget>[
+            AppSurface(
+              key: const ValueKey<String>('ephemeral-storage-banner'),
+              padding: const EdgeInsets.symmetric(
+                horizontal: AppSpacing.md,
+                vertical: AppSpacing.sm,
+              ),
+              child: Row(
+                children: <Widget>[
+                  AppIcon(
+                    AppIcons.warning,
+                    size: AppIconSize.sm,
+                    color: colors.warning,
+                  ),
+                  const SizedBox(width: AppSpacing.sm),
+                  Expanded(
+                    child: Text(
+                      kIsWeb
+                          ? 'Web preview uses in-memory storage: projects will not be saved after page reload.'
+                          : 'In-memory storage active: projects will not be saved to disk.',
+                      style: theme.typography.caption.copyWith(
+                        color: colors.textSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: AppSpacing.md),
+          ],
 
           // Crash Recovery Banner (Shown only if present)
           recoveryAsync.maybeWhen(

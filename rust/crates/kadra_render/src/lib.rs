@@ -19,6 +19,7 @@ pub mod error;
 pub mod eval;
 pub mod geometry;
 pub mod hit_test;
+pub mod image_cache;
 pub mod renderer;
 pub mod scene_graph;
 pub mod text;
@@ -30,11 +31,18 @@ pub use command::DrawCommand;
 pub use error::RenderError;
 pub use eval::{evaluate_animatable, evaluate_easing, Lerp};
 pub use geometry::{Affine2D, Rect};
-pub use hit_test::{compute_scene_node_bounds, hit_test, HitTestResult, NodeBoundsInfo};
+pub use hit_test::{
+    compute_scene_node_bounds, compute_scene_node_bounds_with_fonts, hit_test, hit_test_with_fonts,
+    HitTestResult, NodeBoundsInfo,
+};
+pub use image_cache::{
+    CachedImageState, DecodedImage, ImageCache, SyncImagesReport, MAX_IMAGE_DIMENSION,
+    MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS,
+};
 pub use renderer::SceneRenderer;
-pub use scene_graph::prepare_scene;
+pub use scene_graph::{is_node_effectively_locked, prepare_scene, ResolvedHierarchy};
 pub use text::{
-    FontManager, LoadedFontInfo, ShapedGlyph, ShapedLine, ShapedText, TextError, TextShaper,
-    TextShapingParams,
+    FontManager, LoadedFontInfo, ResolvedFont, ShapedGlyph, ShapedLine, ShapedText, TextError,
+    TextShaper, TextShapingParams,
 };
 pub use types::{RenderContext, RenderOptions, RenderResult};

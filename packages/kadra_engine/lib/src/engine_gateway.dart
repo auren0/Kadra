@@ -2,6 +2,7 @@ import 'package:meta/meta.dart';
 
 import 'asset_gateway.dart';
 import 'document_gateway.dart';
+import 'project_storage_gateway.dart';
 import 'render_gateway.dart';
 
 /// Features an engine backend may provide. The UI must query capabilities
@@ -66,4 +67,12 @@ extension EngineGatewayRenderX on EngineGateway {
   /// Casts this gateway to [RenderGateway] if supported, otherwise null.
   RenderGateway? get renderGateway =>
       this is RenderGateway ? this as RenderGateway : null;
+}
+
+/// Convenience extension accessing persistent project storage when an [EngineGateway]
+/// implements [ProjectStorageGateway].
+extension EngineGatewayProjectStorageX on EngineGateway {
+  /// Casts this gateway to [ProjectStorageGateway] if supported, otherwise null.
+  ProjectStorageGateway? get projectStorageGateway =>
+      this is ProjectStorageGateway ? this as ProjectStorageGateway : null;
 }

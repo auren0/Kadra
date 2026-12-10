@@ -2,6 +2,7 @@
 
 use crate::geometry::Rect;
 use crate::scene_graph::resolve_hierarchy;
+use crate::text::FontManager;
 use kadra_doc::{
     NodeId, NodeKind, Point2D, Scene, SceneNode, ShapeType, TimeMicros, Track, TrackId,
 };
@@ -27,8 +28,10 @@ pub struct NodeBoundsInfo {
     pub parent_id: Option<NodeId>,
     /// Whether the node is visible at the queried timestamp.
     pub is_visible: bool,
-    /// Whether the node is locked against interactive selection and edits.
+    /// Whether the node itself has `is_locked = true`.
     pub is_locked: bool,
+    /// Computed effective lock state accounting for the node and all ancestor groups.
+    pub effective_locked: bool,
     /// Layer sorting z-index.
     pub z_index: i32,
     /// Axis-aligned bounding box in canvas coordinates.
@@ -55,12 +58,20 @@ pub fn hit_test(
     time: TimeMicros,
     include_invisible: bool,
 ) -> Option<HitTestResult> {
-    let track_map: HashMap<&TrackId, (&Track, usize)> = scene
-        .tracks
-        .iter()
-        .enumerate()
-        .map(|(idx, trk)| (&trk.id, (trk, idx)))
-        .collect();
+    hit_test_with_fonts(scene, point, time, include_invisible, None)
+}
+
+/// Hit-tests a point in canvas space using an optional [`FontManager`] so text nodes
+/// resolve their `font_asset_id` and exact glyph metrics deterministically.
+pub fn hit_test_with_fonts(
+    scene: &Scene,
+    point: Point2D,
+    time: TimeMicros,
+    include_invisible: bool,
+    mut font_manager: Option<&mut FontManager>,
+) -> Option<HitTestResult> {
+    let track_map: HashMap<&TrackId, &Track> =
+        scene.tracks.iter().map(|trk| (&trk.id, trk)).collect();
 
     let node_map: HashMap<&NodeId, (&kadra_doc::SceneNode, usize)> = scene
         .nodes
@@ -69,10 +80,10 @@ pub fn hit_test(
         .map(|(idx, n)| (&n.id, (n, idx)))
         .collect();
 
-    // Collect candidates with their sort keys
-    let mut candidates = Vec::new();
+    // Evaluate front-to-back in exact reverse of canonical bottom-to-top composition order
+    for node_idx in scene.composition_order_indices().into_iter().rev() {
+        let node = &scene.nodes[node_idx];
 
-    for (node_idx, node) in scene.nodes.iter().enumerate() {
         if matches!(node.kind, NodeKind::Audio(_) | NodeKind::Group(_)) {
             continue;
         }
@@ -89,43 +100,33 @@ pub fn hit_test(
             continue;
         }
 
-        let (track_z_index, track_idx) = if let Some(ref trk_id) = node.track_id {
-            if let Some((trk, idx)) = track_map.get(trk_id) {
+        if let Some(ref trk_id) = node.track_id {
+            if let Some(trk) = track_map.get(trk_id) {
                 if !trk.is_visible && !include_invisible {
                     continue;
                 }
-                (trk.z_index, *idx)
-            } else {
-                (0, usize::MAX)
             }
-        } else {
-            (0, usize::MAX)
-        };
+        }
 
-        let Ok((world_transform, world_opacity)) =
-            resolve_hierarchy(node, &node_map, time, include_invisible)
-        else {
+        let Ok(resolved) = resolve_hierarchy(node, &node_map, time, include_invisible) else {
             continue;
         };
 
-        if world_opacity <= 0.0 && !include_invisible {
+        if resolved.effective_locked {
             continue;
         }
 
-        let sort_key = (track_z_index, track_idx, node.z_index, node_idx);
-        candidates.push((node, world_transform, sort_key));
-    }
+        if (!resolved.effective_visible || resolved.world_opacity <= 0.0) && !include_invisible {
+            continue;
+        }
 
-    // Sort by painter's order ascending, then reverse to evaluate front-to-back
-    candidates.sort_by_key(|c| c.2);
-
-    for (node, world_transform, _) in candidates.into_iter().rev() {
+        let world_transform = resolved.world_transform;
         let Some(inv_transform) = world_transform.inverse() else {
             continue;
         };
 
         let local_pt = inv_transform.transform_point(point);
-        let (w, h) = resolve_node_dimensions(node);
+        let (w, h) = resolve_node_dimensions(node, font_manager.as_deref_mut());
 
         let is_hit = match &node.kind {
             NodeKind::Shape(shape) => match shape.shape_type {
@@ -181,6 +182,17 @@ pub fn compute_scene_node_bounds(
     time: TimeMicros,
     include_invisible: bool,
 ) -> Vec<NodeBoundsInfo> {
+    compute_scene_node_bounds_with_fonts(scene, time, include_invisible, None)
+}
+
+/// Computes transformed canvas-space bounding boxes using an optional [`FontManager`]
+/// so styled text nodes accurately resolve their `font_asset_id` and layout dimensions.
+pub fn compute_scene_node_bounds_with_fonts(
+    scene: &Scene,
+    time: TimeMicros,
+    include_invisible: bool,
+    mut font_manager: Option<&mut FontManager>,
+) -> Vec<NodeBoundsInfo> {
     let node_map: HashMap<&NodeId, (&kadra_doc::SceneNode, usize)> = scene
         .nodes
         .iter()
@@ -190,7 +202,8 @@ pub fn compute_scene_node_bounds(
 
     let mut result = Vec::new();
 
-    for node in &scene.nodes {
+    for node_idx in scene.composition_order_indices() {
+        let node = &scene.nodes[node_idx];
         if matches!(node.kind, NodeKind::Audio(_) | NodeKind::Group(_)) {
             continue;
         }
@@ -203,17 +216,16 @@ pub fn compute_scene_node_bounds(
             continue;
         }
 
-        let Ok((world_transform, world_opacity)) =
-            resolve_hierarchy(node, &node_map, time, include_invisible)
-        else {
+        let Ok(resolved) = resolve_hierarchy(node, &node_map, time, include_invisible) else {
             continue;
         };
 
-        if world_opacity <= 0.0 && !include_invisible {
+        if (!resolved.effective_visible || resolved.world_opacity <= 0.0) && !include_invisible {
             continue;
         }
 
-        let (w, h) = resolve_node_dimensions(node);
+        let world_transform = resolved.world_transform;
+        let (w, h) = resolve_node_dimensions(node, font_manager.as_deref_mut());
 
         let corners = [
             world_transform.transform_point(Point2D::new(0.0, 0.0)),
@@ -228,8 +240,9 @@ pub fn compute_scene_node_bounds(
         result.push(NodeBoundsInfo {
             node_id: node.id.clone(),
             parent_id: node.parent_id.clone(),
-            is_visible: node.is_visible,
+            is_visible: resolved.effective_visible,
             is_locked: node.is_locked,
+            effective_locked: resolved.effective_locked,
             z_index: node.z_index,
             aabb,
             corners,
@@ -242,38 +255,52 @@ pub fn compute_scene_node_bounds(
 }
 
 /// Computes the effective width and height of a node, automatically measuring
-/// styled text blocks if their transform dimensions are zero or unconstrained.
-fn resolve_node_dimensions(node: &SceneNode) -> (f64, f64) {
+/// styled text blocks using [`FontManager`] and `font_asset_id` when dimensions are
+/// unconstrained or when shaped text overflows explicit height.
+fn resolve_node_dimensions(node: &SceneNode, font_manager: Option<&mut FontManager>) -> (f64, f64) {
     let raw_w = node.transform.size.width;
     let raw_h = node.transform.size.height;
 
     if let NodeKind::Text(ref text_node) = node.kind {
-        if raw_w <= 0.0 || raw_h <= 0.0 {
-            let params = crate::text::TextShapingParams {
-                text: &text_node.text,
-                font_family: &text_node.font_family,
-                font_size: text_node.font_size,
-                font_weight: text_node.font_weight,
-                alignment: text_node.alignment,
-                letter_spacing: text_node.letter_spacing,
-                line_height: text_node.line_height,
-                box_width: if raw_w > 0.0 { Some(raw_w) } else { None },
-                box_height: if raw_h > 0.0 { Some(raw_h) } else { None },
-            };
-            let mut fs = cosmic_text::FontSystem::new();
-            if let Ok(shaped) = crate::text::TextShaper::shape(&mut fs, &params) {
-                let eff_w = if raw_w > 0.0 {
-                    raw_w
-                } else {
-                    shaped.layout_width.max(10.0)
-                };
-                let eff_h = if raw_h > 0.0 {
-                    raw_h
-                } else {
-                    shaped.layout_height.max(10.0)
-                };
-                return (eff_w, eff_h);
+        let mut fallback_fm;
+        let fm: &mut FontManager = match font_manager {
+            Some(existing) => existing,
+            None => {
+                fallback_fm = FontManager::new();
+                &mut fallback_fm
             }
+        };
+
+        let resolved_font = fm.resolve_font(
+            text_node.font_asset_id.as_ref(),
+            &text_node.font_family,
+            text_node.font_weight,
+        );
+
+        let params = crate::text::TextShapingParams {
+            text: &text_node.text,
+            font_family: &resolved_font.family,
+            font_size: text_node.font_size,
+            font_weight: resolved_font.weight,
+            alignment: text_node.alignment,
+            letter_spacing: text_node.letter_spacing,
+            line_height: text_node.line_height,
+            box_width: if raw_w > 0.0 { Some(raw_w) } else { None },
+            box_height: if raw_h > 0.0 { Some(raw_h) } else { None },
+        };
+
+        if let Ok(shaped) = crate::text::TextShaper::shape(fm.font_system_mut(), &params) {
+            let eff_w = if raw_w > 0.0 {
+                raw_w.max(shaped.layout_width)
+            } else {
+                shaped.layout_width.max(10.0)
+            };
+            let eff_h = if raw_h > 0.0 {
+                raw_h.max(shaped.layout_height)
+            } else {
+                shaped.layout_height.max(10.0)
+            };
+            return (eff_w, eff_h);
         }
     }
 

@@ -144,3 +144,12 @@ All 26 test scenarios are verified across automated test suites:
   - Re-rendering and race condition prevention (Scenarios 22–23)
   - Clean disposal and compact screen responsiveness (Scenarios 24–25)
   - Real native Rust FFI integration via `NativeEngineGateway` (Scenario 26)
+
+---
+
+## 10. P4-05 Stabilization Updates (Hierarchical Lock & Async Consistency)
+
+- **Effective Lock Propagation:** `NodeBoundsInfo` / `SceneNodeBounds` / `EngineNodeBounds` expose both own `isLocked` and computed `effectiveLocked` (`node.isLocked || anyAncestor.isLocked`, cycle-safe, never serialized). Hit-testing, marquee selection, `hitTestHandle`, move/resize/rotate, and `CanvasOverlayPainter` (hides interactive handles when `isSelectionLocked`) all honor `effectiveLocked`.
+- **Safe Mid-Drag Lock Cancellation:** Locking an already-selected or currently dragged object cancels any active transform gesture safely via `CanvasEditorController.toggleNodeLock` and `CanvasInteractionController.refreshBounds()`, restoring clean non-interactive gizmo state.
+- **Serialized Gesture Queue & Stale-Frame Protection:** `CanvasInteractionController` serializes `beginGesture -> updateGestureOp -> commitGesture` / `cancelGesture` on a zone-safe FIFO queue with generation counters, latest-pointer coalescing, and monotonic frame sequencing (`_renderSeq` / `_renderFrameSeq`) so cancelled drags cannot re-apply stale updates and outdated frames never overwrite newer renders.
+- **Canonical Composition Hit-Testing:** `hit_test` iterates `Scene::composition_order_indices().rev()` in lockstep with `CpuBackend` and `LayerTreePanel`.

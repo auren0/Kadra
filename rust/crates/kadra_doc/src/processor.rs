@@ -3,7 +3,7 @@
 
 use crate::anim::Animatable;
 use crate::id::{NodeId, SceneId, TransactionId};
-use crate::node::NodeKind;
+use crate::node::{NodeKind, ShapeNode, TextNode};
 use crate::op::{DocumentOp, OpError};
 use crate::project::Project;
 use crate::transform::Transform2D;
@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, VecDeque};
 /// Default capacity limit for the undo history stack.
 pub const DEFAULT_MAX_HISTORY_ENTRIES: usize = 100;
 
-/// State of an active, high-frequency continuous user gesture (e.g. dragging, resizing, rotating).
+/// State of an active, high-frequency continuous user gesture (e.g. dragging, resizing, rotating,
+/// scrubbing opacity, stroke width, corner radius, or typography sliders).
 ///
 /// Captures initial states of touched entities at the moment of their first modification,
 /// enabling continuous in-place preview updates without polluting the Undo stack or
@@ -30,6 +31,10 @@ pub struct ActiveGesture {
     pub initial_opacities: BTreeMap<(SceneId, NodeId), Animatable<f64>>,
     /// Maps `(scene_id, node_id)` to the initial text before the gesture started.
     pub initial_texts: BTreeMap<(SceneId, NodeId), String>,
+    /// Maps `(scene_id, node_id)` to the initial shape style before the gesture started.
+    pub initial_shape_styles: BTreeMap<(SceneId, NodeId), ShapeNode>,
+    /// Maps `(scene_id, node_id)` to the initial text style before the gesture started.
+    pub initial_text_styles: BTreeMap<(SceneId, NodeId), TextNode>,
     /// Number of incremental updates applied during this gesture.
     pub update_count: usize,
 }
@@ -43,6 +48,8 @@ impl ActiveGesture {
             initial_transforms: BTreeMap::new(),
             initial_opacities: BTreeMap::new(),
             initial_texts: BTreeMap::new(),
+            initial_shape_styles: BTreeMap::new(),
+            initial_text_styles: BTreeMap::new(),
             update_count: 0,
         }
     }
@@ -174,6 +181,31 @@ impl CommandProcessor {
         }
 
         let inverse = op.apply_to_project(&mut self.project)?;
+
+        // Suppress empty history entries for pure no-op ReorderNode operations
+        if let DocumentOp::ReorderNode {
+            from_index,
+            to_index,
+            new_z_index,
+            old_z_index,
+            new_children_ids,
+            ..
+        } = &inverse
+        {
+            if from_index == to_index && new_z_index == old_z_index && new_children_ids.is_none() {
+                return Ok(());
+            }
+        }
+        if let DocumentOp::ReorderScene {
+            from_index,
+            to_index,
+            ..
+        } = &inverse
+        {
+            if from_index == to_index {
+                return Ok(());
+            }
+        }
 
         // New operation invalidates existing redo history
         self.redo_stack.clear();
@@ -416,9 +448,163 @@ impl CommandProcessor {
         }
     }
 
+    /// High-frequency update for a shape node's style during an active gesture.
+    pub fn update_gesture_shape_style(
+        &mut self,
+        scene_id: SceneId,
+        node_id: NodeId,
+        new_shape: ShapeNode,
+    ) -> Result<(), OpError> {
+        let gesture = self
+            .active_gesture
+            .as_mut()
+            .ok_or(OpError::NoActiveGesture)?;
+
+        if let Some(stroke) = &new_shape.stroke {
+            if !stroke.width.is_finite() || stroke.width < 0.0 {
+                return Err(OpError::ValidationFailed(
+                    ValidationError::NonFiniteNumber {
+                        field: "stroke.width".to_string(),
+                    },
+                ));
+            }
+        }
+        match &new_shape.shape_type {
+            crate::node::ShapeType::RoundedRectangle { corner_radius } => {
+                if !corner_radius.is_finite() || *corner_radius < 0.0 {
+                    return Err(OpError::ValidationFailed(
+                        ValidationError::NonFiniteNumber {
+                            field: "corner_radius".to_string(),
+                        },
+                    ));
+                }
+            }
+            crate::node::ShapeType::Polygon { sides } => {
+                if *sides < 3 {
+                    return Err(OpError::ValidationFailed(
+                        ValidationError::ConstraintViolation {
+                            description: format!("Polygon sides must be >= 3, found {}", sides),
+                        },
+                    ));
+                }
+            }
+            crate::node::ShapeType::Star {
+                points,
+                inner_radius_ratio,
+            } => {
+                if *points < 3 {
+                    return Err(OpError::ValidationFailed(
+                        ValidationError::ConstraintViolation {
+                            description: format!("Star points must be >= 3, found {}", points),
+                        },
+                    ));
+                }
+                if !inner_radius_ratio.is_finite()
+                    || *inner_radius_ratio < 0.0
+                    || *inner_radius_ratio > 1.0
+                {
+                    return Err(OpError::ValidationFailed(
+                        ValidationError::NonFiniteNumber {
+                            field: "star.inner_radius_ratio".to_string(),
+                        },
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        let scene = self
+            .project
+            .find_scene_mut(&scene_id)
+            .ok_or_else(|| OpError::SceneNotFound(scene_id.clone()))?;
+
+        let node = scene
+            .find_node_mut(&node_id)
+            .ok_or_else(|| OpError::NodeNotFound(node_id.clone()))?;
+
+        if let NodeKind::Shape(ref mut shape_node) = node.kind {
+            let key = (scene_id, node_id);
+            gesture
+                .initial_shape_styles
+                .entry(key)
+                .or_insert_with(|| shape_node.clone());
+
+            *shape_node = new_shape;
+            gesture.update_count += 1;
+            Ok(())
+        } else {
+            Err(OpError::InvalidNodeType {
+                expected: "Shape",
+                found: node.kind.type_name(),
+            })
+        }
+    }
+
+    /// High-frequency update for a text node's typography style during an active gesture.
+    pub fn update_gesture_text_style(
+        &mut self,
+        scene_id: SceneId,
+        node_id: NodeId,
+        new_style: TextNode,
+    ) -> Result<(), OpError> {
+        let gesture = self
+            .active_gesture
+            .as_mut()
+            .ok_or(OpError::NoActiveGesture)?;
+
+        if !new_style.font_size.is_finite() || new_style.font_size <= 0.0 {
+            return Err(OpError::ValidationFailed(
+                ValidationError::NonFiniteNumber {
+                    field: "font_size".to_string(),
+                },
+            ));
+        }
+        if !new_style.letter_spacing.is_finite() {
+            return Err(OpError::ValidationFailed(
+                ValidationError::NonFiniteNumber {
+                    field: "letter_spacing".to_string(),
+                },
+            ));
+        }
+        if !new_style.line_height.is_finite() || new_style.line_height <= 0.0 {
+            return Err(OpError::ValidationFailed(
+                ValidationError::NonFiniteNumber {
+                    field: "line_height".to_string(),
+                },
+            ));
+        }
+
+        let scene = self
+            .project
+            .find_scene_mut(&scene_id)
+            .ok_or_else(|| OpError::SceneNotFound(scene_id.clone()))?;
+
+        let node = scene
+            .find_node_mut(&node_id)
+            .ok_or_else(|| OpError::NodeNotFound(node_id.clone()))?;
+
+        if let NodeKind::Text(ref mut text_node) = node.kind {
+            let key = (scene_id, node_id);
+            gesture
+                .initial_text_styles
+                .entry(key)
+                .or_insert_with(|| text_node.clone());
+
+            *text_node = new_style;
+            gesture.update_count += 1;
+            Ok(())
+        } else {
+            Err(OpError::InvalidNodeType {
+                expected: "Text",
+                found: node.kind.type_name(),
+            })
+        }
+    }
+
     /// Updates the gesture using a supported [`DocumentOp`].
     ///
-    /// Supports `UpdateTransform`, `UpdateOpacity`, `UpdateText`, and `Batch`.
+    /// Supports `UpdateTransform`, `UpdateOpacity`, `UpdateText`, `UpdateShapeStyle`,
+    /// `UpdateTextStyle`, and `Batch`.
     pub fn update_gesture(&mut self, op: DocumentOp) -> Result<(), OpError> {
         match op {
             DocumentOp::UpdateTransform {
@@ -442,6 +628,20 @@ impl CommandProcessor {
                 ..
             } => self.update_gesture_text(scene_id, node_id, new_text),
 
+            DocumentOp::UpdateShapeStyle {
+                scene_id,
+                node_id,
+                new_shape,
+                ..
+            } => self.update_gesture_shape_style(scene_id, node_id, new_shape),
+
+            DocumentOp::UpdateTextStyle {
+                scene_id,
+                node_id,
+                new_style,
+                ..
+            } => self.update_gesture_text_style(scene_id, node_id, new_style),
+
             DocumentOp::Batch { operations } => {
                 for sub_op in operations {
                     self.update_gesture(sub_op)?;
@@ -450,7 +650,7 @@ impl CommandProcessor {
             }
 
             _ => Err(OpError::ConstraintViolation(
-                "Continuous gestures only support property updates (Transform, Opacity, Text)"
+                "Continuous gestures only support property updates (Transform, Opacity, Text, ShapeStyle, TextStyle)"
                     .to_string(),
             )),
         }
@@ -517,91 +717,111 @@ impl CommandProcessor {
             }
         }
 
+        // Check for net shape style changes
+        for ((scene_id, node_id), initial_shape) in gesture.initial_shape_styles {
+            if let Some(scene) = self.project.find_scene(&scene_id) {
+                if let Some(node) = scene.find_node(&node_id) {
+                    if let NodeKind::Shape(s) = &node.kind {
+                        if s != &initial_shape {
+                            changes.push(DocumentOp::UpdateShapeStyle {
+                                scene_id: scene_id.clone(),
+                                node_id: node_id.clone(),
+                                new_shape: s.clone(),
+                                old_shape: Some(initial_shape),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check for net text style changes
+        for ((scene_id, node_id), initial_style) in gesture.initial_text_styles {
+            if let Some(scene) = self.project.find_scene(&scene_id) {
+                if let Some(node) = scene.find_node(&node_id) {
+                    if let NodeKind::Text(t) = &node.kind {
+                        if t != &initial_style {
+                            changes.push(DocumentOp::UpdateTextStyle {
+                                scene_id: scene_id.clone(),
+                                node_id: node_id.clone(),
+                                new_style: t.clone(),
+                                old_style: Some(initial_style),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         if changes.is_empty() {
             // No net change: do not pollute undo history
             return Ok(false);
         }
 
+        let invert_change = |change: DocumentOp| match change {
+            DocumentOp::UpdateTransform {
+                scene_id,
+                node_id,
+                new_transform,
+                old_transform,
+            } => DocumentOp::UpdateTransform {
+                scene_id,
+                node_id,
+                new_transform: old_transform.unwrap(),
+                old_transform: Some(new_transform),
+            },
+            DocumentOp::UpdateOpacity {
+                scene_id,
+                node_id,
+                new_opacity,
+                old_opacity,
+            } => DocumentOp::UpdateOpacity {
+                scene_id,
+                node_id,
+                new_opacity: old_opacity.unwrap(),
+                old_opacity: Some(new_opacity),
+            },
+            DocumentOp::UpdateText {
+                scene_id,
+                node_id,
+                new_text,
+                old_text,
+            } => DocumentOp::UpdateText {
+                scene_id,
+                node_id,
+                new_text: old_text.unwrap(),
+                old_text: Some(new_text),
+            },
+            DocumentOp::UpdateShapeStyle {
+                scene_id,
+                node_id,
+                new_shape,
+                old_shape,
+            } => DocumentOp::UpdateShapeStyle {
+                scene_id,
+                node_id,
+                new_shape: old_shape.unwrap(),
+                old_shape: Some(new_shape),
+            },
+            DocumentOp::UpdateTextStyle {
+                scene_id,
+                node_id,
+                new_style,
+                old_style,
+            } => DocumentOp::UpdateTextStyle {
+                scene_id,
+                node_id,
+                new_style: old_style.unwrap(),
+                old_style: Some(new_style),
+            },
+            other => other,
+        };
+
         // Generate inverse operation(s) to place onto the undo stack
         let undo_op = if changes.len() == 1 {
-            let change = changes.pop().unwrap();
-            match change {
-                DocumentOp::UpdateTransform {
-                    scene_id,
-                    node_id,
-                    new_transform,
-                    old_transform,
-                } => DocumentOp::UpdateTransform {
-                    scene_id,
-                    node_id,
-                    new_transform: old_transform.unwrap(),
-                    old_transform: Some(new_transform),
-                },
-                DocumentOp::UpdateOpacity {
-                    scene_id,
-                    node_id,
-                    new_opacity,
-                    old_opacity,
-                } => DocumentOp::UpdateOpacity {
-                    scene_id,
-                    node_id,
-                    new_opacity: old_opacity.unwrap(),
-                    old_opacity: Some(new_opacity),
-                },
-                DocumentOp::UpdateText {
-                    scene_id,
-                    node_id,
-                    new_text,
-                    old_text,
-                } => DocumentOp::UpdateText {
-                    scene_id,
-                    node_id,
-                    new_text: old_text.unwrap(),
-                    old_text: Some(new_text),
-                },
-                other => other,
-            }
+            invert_change(changes.pop().unwrap())
         } else {
-            let mut inverse_ops = Vec::with_capacity(changes.len());
-            for change in changes {
-                let inv = match change {
-                    DocumentOp::UpdateTransform {
-                        scene_id,
-                        node_id,
-                        new_transform,
-                        old_transform,
-                    } => DocumentOp::UpdateTransform {
-                        scene_id,
-                        node_id,
-                        new_transform: old_transform.unwrap(),
-                        old_transform: Some(new_transform),
-                    },
-                    DocumentOp::UpdateOpacity {
-                        scene_id,
-                        node_id,
-                        new_opacity,
-                        old_opacity,
-                    } => DocumentOp::UpdateOpacity {
-                        scene_id,
-                        node_id,
-                        new_opacity: old_opacity.unwrap(),
-                        old_opacity: Some(new_opacity),
-                    },
-                    DocumentOp::UpdateText {
-                        scene_id,
-                        node_id,
-                        new_text,
-                        old_text,
-                    } => DocumentOp::UpdateText {
-                        scene_id,
-                        node_id,
-                        new_text: old_text.unwrap(),
-                        old_text: Some(new_text),
-                    },
-                    other => other,
-                };
-                inverse_ops.push(inv);
-            }
+            let mut inverse_ops: Vec<DocumentOp> = changes.into_iter().map(invert_change).collect();
             inverse_ops.reverse();
             DocumentOp::Batch {
                 operations: inverse_ops,
@@ -652,6 +872,28 @@ impl CommandProcessor {
                 if let Some(node) = scene.find_node_mut(&node_id) {
                     if let NodeKind::Text(ref mut t) = node.kind {
                         t.text = initial_text;
+                    }
+                }
+            }
+        }
+
+        // Revert shape styles
+        for ((scene_id, node_id), initial_shape) in gesture.initial_shape_styles {
+            if let Some(scene) = self.project.find_scene_mut(&scene_id) {
+                if let Some(node) = scene.find_node_mut(&node_id) {
+                    if let NodeKind::Shape(ref mut s) = node.kind {
+                        *s = initial_shape;
+                    }
+                }
+            }
+        }
+
+        // Revert text styles
+        for ((scene_id, node_id), initial_style) in gesture.initial_text_styles {
+            if let Some(scene) = self.project.find_scene_mut(&scene_id) {
+                if let Some(node) = scene.find_node_mut(&node_id) {
+                    if let NodeKind::Text(ref mut t) = node.kind {
+                        *t = initial_style;
                     }
                 }
             }

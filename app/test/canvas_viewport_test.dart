@@ -114,6 +114,17 @@ class _FailingRenderSession implements EngineRenderSession {
 
   @override
   Future<int> syncProjectFonts({required String assetStoreRoot}) async => 0;
+
+  @override
+  Future<int> syncProjectImages({required String assetStoreRoot}) async => 0;
+
+  @override
+  Future<({int width, int height})?> loadImageFromStore({
+    required String assetStoreRoot,
+    required String assetId,
+    required String hash,
+    required String fileExtension,
+  }) async => null;
 }
 
 Widget _buildViewportApp({

@@ -31,12 +31,12 @@ The Layer Tree Panel and Context-Sensitive Property Inspector form the control s
    - `EngineDocumentSession` owns the document state and the linear reversible command history.
    - `CanvasSelectionModel` owns active selection state (`selectedNodeIds`, `primarySelection`).
    - Neither the layer panel nor the inspector maintains an independent copy of project state; all views reactively read the parsed immutable snapshot (`CanvasEditorController.document`) and selection model.
-2. **Deterministic Canvas Stacking Order**:
-   - In Kadra's scene representation (`scene.nodes`), index `0` is rendered first (deepest background), while index `N - 1` is rendered last (top-most visual element).
-   - In accordance with established design UX (Figma, Illustrator, Canva), `LayerTreePanel` renders rows top-to-bottom matching the visual stack: row `0` represents the visually top-most element (`scene.nodes.last`), and row `N - 1` represents the background (`scene.nodes.first`).
-3. **Coalesced Continuous Gestures & Single-Entry Undo**:
-   - Continuous interactions (e.g. dragging the layer opacity slider, moving/resizing gizmos) bracket intermediate mutations between `beginGesture()` and `commitGesture()`.
-   - Exactly **one** Undo entry is committed per completed drag, preventing history pollution and retaining instantaneous responsiveness.
+2. **Deterministic Hierarchical Canvas Stacking Order**:
+   - `Scene::composition_order_indices()` in `kadra_doc` defines the single canonical bottom-to-top painter's order (root nodes sorted by `(track_z_index, track_idx, z_index, node_idx)`, children within a group sorted by `(z_index, position_in_children_ids, node_idx)` with cycle protection).
+   - `CpuBackend`, `hit_test`, `compute_scene_node_bounds`, and `LayerTreePanel` (`SceneSnapshot.buildLayerTreeEntries()`, reversed top-to-bottom with group indentation `depth`) all follow this identical order.
+3. **Coalesced Continuous Gestures & Serialized Transactions**:
+   - All 9 document-mutating `AppSlider` controls across `LayerTreePanel`, `TransformSection`, `ShapeInspectorSection`, and `TypographyInspectorSection` use `onChangeStart` / `onChanged` / `onChangeEnd` / `onChangeCancel` wired to `CanvasEditorController`'s serialized FIFO queue (`beginPropertyGesture` -> `update*Gesture` -> `commitGesture` / `cancelGesture`).
+   - Exactly **one** Undo entry is committed per completed drag (zero on cancel or no-op); conflicting concurrent panel gestures are rejected; closing panels, changing selection, or disposing cancels active transactions cleanly.
 4. **Strict Design System Fidelity**:
    - Zero Material 3 or Cupertino imports (`package:flutter/widgets.dart` and `package:kadra_design/kadra_design.dart` exclusively).
    - Icons sourced exclusively from Microsoft Fluent UI System Icons (`AppIcons`).
@@ -74,12 +74,12 @@ File: `app/lib/src/canvas/panels/layer_tree_panel.dart`
   - Multi-selection support: standard click sets primary selection; `Shift` / `Ctrl` + click toggles selection membership.
 - **Locking & Visibility**:
   - Toggling visibility immediately updates Rust rasterizer (`EngineRenderSession.updateDocument`) and scene snapshot.
-  - Locked layers cannot be translated, rotated, or transformed via canvas gizmos, but remain selectable and unlockable in the panel.
+  - Effective lock (`effectiveLocked = node.isLocked || anyAncestor.isLocked`, computed without mutating descendants' own `isLocked` and never serialized) prevents pointer move/resize/rotate, marquee selection, alignment, and inspector geometry editing while leaving rendered pixels unchanged.
+  - Rows locked solely by an ancestor group display a dedicated inherited lock indicator (`layer-inherited-lock-<id>`) while keeping the node's own lock toggle independent.
 - **Reordering (Drag-and-Drop)**:
-  - Dragging layer item provides insertion preview line.
-  - Target index calculation maps display index `displayIdx` to document composition index:
-    $$\text{docIdx} = (\text{totalNodes} - 1) - \text{displayIdx}$$
-  - Dispatches single `ReorderNodeOp` on drop. Failed drops do not alter history or record undo steps.
+  - Global-coordinate hit-testing against row `GlobalKey`s (4 px drag threshold) provides insertion preview line across sibling rows.
+  - Cross-group and cross-track drops are rejected without modifying the document or history.
+  - Dispatches scoped `ReorderNodeOp` updating sibling `z_index` and `GroupNode.children_ids` in exactly **one** reversible Undo entry (zero entries on no-op or rejected drops).
 - **Quick Controls**:
   - Active selection displays quick opacity slider (`0–100%`) and compositing blend mode flyout (`AppPopover`).
 
@@ -110,13 +110,10 @@ Mounted via `CanvasPropertiesSection`:
 ### 3. Single TextNode Selected
 - **TransformSection** & **AlignmentSection**.
 - **TypographyInspectorSection**:
-  - Font family flyout selector (listing engine loaded fonts).
-  - Font size slider ($8–144$ px) with live numeric readout.
-  - Font weight picker (Regular 400, Medium 500, SemiBold 600, Bold 700).
-  - Text alignment segmented button row (`textAlignLeft`, `textAlignCenter`, `textAlignRight`, `textAlignJustify`).
-  - Line height slider ($0.8–3.0$).
-  - Letter spacing slider ($-2.0$ to $+10.0$ px).
-  - Text color swatch palette.
+  - Font selector backed strictly by loaded `EngineLoadedFont` records (project assets and builtin fonts); atomically updates `(fontFamily, fontWeight, fontAssetId)` in one Undo step (setting `fontAssetId` for project fonts and explicitly clearing `fontAssetId: null` via sentinel `TextNodeSnapshot.copyWith` for builtin fonts).
+  - Weight picker displays only weights actually available for the selected font.
+  - Font size ($8–144$ px), line height ($0.8–3.0$), and letter spacing ($-2.0$ to $+10.0$ px) sliders run inside coalesced `ActiveGesture` transactions.
+  - Text alignment segmented button row (`textAlignLeft`, `textAlignCenter`, `textAlignRight`, `textAlignJustify`) and text color swatch palette.
 
 ### 4. Single MediaNode (Image / Video) Selected
 - **TransformSection** & **AlignmentSection**.

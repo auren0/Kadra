@@ -47,6 +47,14 @@ class _ShapeInspectorSectionState extends State<ShapeInspectorSection> {
     return 'Shape';
   }
 
+  ShapeNodeSnapshot _currentShapeSnapshot() {
+    final NodeSnapshot? latest = _controller.document?.findNode(widget.node.id);
+    if (latest != null && latest.kind is ShapeNodeSnapshot) {
+      return latest.kind as ShapeNodeSnapshot;
+    }
+    return widget.shape;
+  }
+
   void _updateShape(ShapeNodeSnapshot updated) {
     _controller.updateShapeStyle(widget.node.id, updated);
   }
@@ -68,11 +76,15 @@ class _ShapeInspectorSectionState extends State<ShapeInspectorSection> {
           // Section Header with Shape Type Popover
           Row(
             children: <Widget>[
-              Text(
-                'Shape Appearance',
-                style: theme.typography.bodyStrong.copyWith(fontSize: 13),
+              Expanded(
+                child: Text(
+                  'Shape Appearance',
+                  style: theme.typography.bodyStrong.copyWith(fontSize: 13),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
-              const Spacer(),
+              const SizedBox(width: AppSpacing.xs),
               AppPopover(
                 controller: _shapeTypePopoverController,
                 child: AppPressable(
@@ -191,16 +203,39 @@ class _ShapeInspectorSectionState extends State<ShapeInspectorSection> {
             ),
             const SizedBox(height: AppSpacing.xxs),
             AppSlider(
+              key: const ValueKey<String>('shape-corner-radius-slider'),
               value: shape.cornerRadius.clamp(0.0, 100.0),
               min: 0.0,
               max: 100.0,
               divisions: 100,
+              semanticLabel: 'Corner radius',
+              onChangeStart: (_) {
+                _controller.beginPropertyGesture(
+                  'Adjust Corner Radius',
+                  owner: 'inspector:shape:corner_radius',
+                );
+              },
               onChanged: (double val) {
-                _updateShape(
-                  shape.copyWith(
-                    shapeType: val > 0 ? 'rounded_rectangle' : shape.shapeType,
+                final ShapeNodeSnapshot current = _currentShapeSnapshot();
+                _controller.updateShapeStyleGesture(
+                  widget.node.id,
+                  current.copyWith(
+                    shapeType: val > 0
+                        ? 'rounded_rectangle'
+                        : current.shapeType,
                     cornerRadius: val,
                   ),
+                  owner: 'inspector:shape:corner_radius',
+                );
+              },
+              onChangeEnd: (_) {
+                _controller.commitGesture(
+                  owner: 'inspector:shape:corner_radius',
+                );
+              },
+              onChangeCancel: () {
+                _controller.cancelGesture(
+                  owner: 'inspector:shape:corner_radius',
                 );
               },
             ),
@@ -227,12 +262,35 @@ class _ShapeInspectorSectionState extends State<ShapeInspectorSection> {
             ),
             const SizedBox(height: AppSpacing.xxs),
             AppSlider(
+              key: const ValueKey<String>('shape-polygon-sides-slider'),
               value: shape.polygonSides.toDouble().clamp(3.0, 12.0),
               min: 3.0,
               max: 12.0,
               divisions: 9,
+              semanticLabel: 'Polygon sides',
+              onChangeStart: (_) {
+                _controller.beginPropertyGesture(
+                  'Adjust Polygon Sides',
+                  owner: 'inspector:shape:polygon_sides',
+                );
+              },
               onChanged: (double val) {
-                _updateShape(shape.copyWith(polygonSides: val.toInt()));
+                final ShapeNodeSnapshot current = _currentShapeSnapshot();
+                _controller.updateShapeStyleGesture(
+                  widget.node.id,
+                  current.copyWith(polygonSides: val.toInt()),
+                  owner: 'inspector:shape:polygon_sides',
+                );
+              },
+              onChangeEnd: (_) {
+                _controller.commitGesture(
+                  owner: 'inspector:shape:polygon_sides',
+                );
+              },
+              onChangeCancel: () {
+                _controller.cancelGesture(
+                  owner: 'inspector:shape:polygon_sides',
+                );
               },
             ),
             const SizedBox(height: AppSpacing.sm),
@@ -257,12 +315,31 @@ class _ShapeInspectorSectionState extends State<ShapeInspectorSection> {
             ),
             const SizedBox(height: AppSpacing.xxs),
             AppSlider(
+              key: const ValueKey<String>('shape-star-points-slider'),
               value: shape.starPoints.toDouble().clamp(3.0, 16.0),
               min: 3.0,
               max: 16.0,
               divisions: 13,
+              semanticLabel: 'Star points',
+              onChangeStart: (_) {
+                _controller.beginPropertyGesture(
+                  'Adjust Star Points',
+                  owner: 'inspector:shape:star_points',
+                );
+              },
               onChanged: (double val) {
-                _updateShape(shape.copyWith(starPoints: val.toInt()));
+                final ShapeNodeSnapshot current = _currentShapeSnapshot();
+                _controller.updateShapeStyleGesture(
+                  widget.node.id,
+                  current.copyWith(starPoints: val.toInt()),
+                  owner: 'inspector:shape:star_points',
+                );
+              },
+              onChangeEnd: (_) {
+                _controller.commitGesture(owner: 'inspector:shape:star_points');
+              },
+              onChangeCancel: () {
+                _controller.cancelGesture(owner: 'inspector:shape:star_points');
               },
             ),
             const SizedBox(height: AppSpacing.sm),
@@ -432,12 +509,35 @@ class _ShapeInspectorSectionState extends State<ShapeInspectorSection> {
             ),
             const SizedBox(height: AppSpacing.xxs),
             AppSlider(
+              key: const ValueKey<String>('shape-stroke-width-slider'),
               value: shape.strokeWidth.clamp(0.5, 32.0),
               min: 0.5,
               max: 32.0,
               divisions: 63,
+              semanticLabel: 'Stroke width',
+              onChangeStart: (_) {
+                _controller.beginPropertyGesture(
+                  'Adjust Stroke Width',
+                  owner: 'inspector:shape:stroke_width',
+                );
+              },
               onChanged: (double val) {
-                _updateShape(shape.copyWith(strokeWidth: val));
+                final ShapeNodeSnapshot current = _currentShapeSnapshot();
+                _controller.updateShapeStyleGesture(
+                  widget.node.id,
+                  current.copyWith(strokeWidth: val),
+                  owner: 'inspector:shape:stroke_width',
+                );
+              },
+              onChangeEnd: (_) {
+                _controller.commitGesture(
+                  owner: 'inspector:shape:stroke_width',
+                );
+              },
+              onChangeCancel: () {
+                _controller.cancelGesture(
+                  owner: 'inspector:shape:stroke_width',
+                );
               },
             ),
           ],

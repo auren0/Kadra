@@ -228,6 +228,7 @@ impl DocumentSession {
                     parent_id: b.parent_id.map(|p| p.to_string()),
                     is_visible: b.is_visible,
                     is_locked: b.is_locked,
+                    effective_locked: b.effective_locked,
                     z_index: b.z_index,
                     aabb_x: b.aabb.x,
                     aabb_y: b.aabb.y,
@@ -662,6 +663,7 @@ pub struct SceneNodeBounds {
     pub parent_id: Option<String>,
     pub is_visible: bool,
     pub is_locked: bool,
+    pub effective_locked: bool,
     pub z_index: i32,
     pub aabb_x: f64,
     pub aabb_y: f64,
@@ -952,7 +954,11 @@ impl RenderSession {
 
             let pt = kadra_doc::Point2D::new(x, y);
             let time = kadra_doc::TimeMicros(time_micros);
-            let hit = kadra_render::hit_test(scene, pt, time, false);
+            let fm_arc = s.renderer.font_manager();
+            let mut fm = fm_arc
+                .lock()
+                .map_err(|e| format!("FontManager lock poisoned: {e}"))?;
+            let hit = kadra_render::hit_test_with_fonts(scene, pt, time, false, Some(&mut fm));
             Ok(hit.map(|h| h.node_id.to_string()))
         })
     }
@@ -976,7 +982,16 @@ impl RenderSession {
             };
 
             let time = kadra_doc::TimeMicros(time_micros);
-            let bounds_list = kadra_render::compute_scene_node_bounds(scene, time, false);
+            let fm_arc = s.renderer.font_manager();
+            let mut fm = fm_arc
+                .lock()
+                .map_err(|e| format!("FontManager lock poisoned: {e}"))?;
+            let bounds_list = kadra_render::compute_scene_node_bounds_with_fonts(
+                scene,
+                time,
+                false,
+                Some(&mut fm),
+            );
             Ok(bounds_list
                 .into_iter()
                 .map(|b| SceneNodeBounds {
@@ -984,6 +999,7 @@ impl RenderSession {
                     parent_id: b.parent_id.map(|p| p.to_string()),
                     is_visible: b.is_visible,
                     is_locked: b.is_locked,
+                    effective_locked: b.effective_locked,
                     z_index: b.z_index,
                     aabb_x: b.aabb.x,
                     aabb_y: b.aabb.y,
@@ -1066,6 +1082,43 @@ impl RenderSession {
         })
     }
 
+    /// Synchronizes project image assets from disk store into the render session cache.
+    pub fn sync_project_images(&self, store_path: String) -> Result<u32, String> {
+        self.with_inner_mut(|s| {
+            let store = kadra_storage::AssetStore::new(store_path)
+                .map_err(|e| format!("Failed to open asset store: {e}"))?;
+            let report = s
+                .renderer
+                .sync_images(&store, &s.project)
+                .map_err(|e| format!("Image synchronization failed: {e}"))?;
+            Ok(report.loaded as u32)
+        })
+    }
+
+    /// Loads and caches a single image asset from disk store, returning its pixel `(width, height)`.
+    pub fn load_image_from_store(
+        &self,
+        store_path: String,
+        asset_id: String,
+        hash: String,
+        file_extension: String,
+    ) -> Result<(u32, u32), String> {
+        self.with_inner(|s| {
+            let store = kadra_storage::AssetStore::new(store_path)
+                .map_err(|e| format!("Failed to open asset store: {e}"))?;
+            let cache = s.renderer.image_cache();
+            let mut guard = cache
+                .lock()
+                .map_err(|e| format!("ImageCache lock poisoned: {e}"))?;
+            guard.load_from_asset_store(
+                &store,
+                &kadra_doc::id::AssetId::new(asset_id),
+                &hash,
+                &file_extension,
+            )
+        })
+    }
+
     /// Closes the session and frees native renderer resources.
     pub fn close(&self) -> Result<(), String> {
         let mut guard = self
@@ -1101,4 +1154,295 @@ pub fn open_empty_render_session(
     height: u32,
 ) -> Result<RenderSession, String> {
     RenderSession::open_empty(title, width, height)
+}
+
+/// FFI-friendly project metadata summary from `kadra_storage`.
+#[derive(Debug, Clone)]
+pub struct FfiProjectMeta {
+    pub id: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub mode: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub snapshot_count: u64,
+}
+
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn parse_project_mode(mode: &str) -> ProjectMode {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "video" => ProjectMode::Video,
+        "hybrid" => ProjectMode::Hybrid,
+        _ => ProjectMode::Design,
+    }
+}
+
+fn project_mode_to_string(mode: ProjectMode) -> String {
+    match mode {
+        ProjectMode::Design => "design".to_string(),
+        ProjectMode::Video => "video".to_string(),
+        ProjectMode::Hybrid => "hybrid".to_string(),
+    }
+}
+
+impl From<kadra_storage::ProjectMetadata> for FfiProjectMeta {
+    fn from(m: kadra_storage::ProjectMetadata) -> Self {
+        Self {
+            id: m.id.as_str().to_string(),
+            title: m.title,
+            width: m.settings.width,
+            height: m.settings.height,
+            mode: project_mode_to_string(m.settings.mode),
+            created_at_ms: m.created_at_ms,
+            updated_at_ms: m.updated_at_ms,
+            snapshot_count: m.snapshot_count,
+        }
+    }
+}
+
+/// Thread-safe session managing persistent SQLite WAL project storage (`kadra_storage`).
+pub struct ProjectStorageSession {
+    inner: Mutex<Option<kadra_storage::ProjectStore>>,
+}
+
+impl ProjectStorageSession {
+    /// Opens or creates a SQLite WAL project repository inside `storage_dir`.
+    pub fn open(storage_dir: String) -> Result<Self, String> {
+        let path = if storage_dir.trim().is_empty() {
+            std::env::temp_dir().join("kadra_storage")
+        } else {
+            std::path::PathBuf::from(storage_dir.trim())
+        };
+
+        let store = kadra_storage::ProjectStore::open(&path)
+            .map_err(|e| format!("Failed to open project store at {:?}: {e}", path))?;
+
+        Ok(Self {
+            inner: Mutex::new(Some(store)),
+        })
+    }
+
+    /// Opens an in-memory project store for isolated tests.
+    pub fn open_in_memory() -> Result<Self, String> {
+        let store = kadra_storage::ProjectStore::open_in_memory()
+            .map_err(|e| format!("Failed to open in-memory project store: {e}"))?;
+
+        Ok(Self {
+            inner: Mutex::new(Some(store)),
+        })
+    }
+
+    fn with_store<F, R>(&self, f: F) -> Result<R, String>
+    where
+        F: FnOnce(&kadra_storage::ProjectStore) -> Result<R, String>,
+    {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|e| format!("Lock poisoned: {e}"))?;
+        let store = guard
+            .as_ref()
+            .ok_or_else(|| "ProjectStorageSession is closed".to_string())?;
+        f(store)
+    }
+
+    /// Creates a new project with an initial editable scene and persists snapshot 0.
+    pub fn create_project(
+        &self,
+        id: String,
+        title: String,
+        width: u32,
+        height: u32,
+        mode: String,
+    ) -> Result<FfiProjectMeta, String> {
+        let width = if width == 0 { 1080 } else { width };
+        let height = if height == 0 { 1080 } else { height };
+        let clean_title = if title.trim().is_empty() {
+            "Untitled Project".to_string()
+        } else {
+            title.trim().to_string()
+        };
+        let now_ms = now_epoch_ms();
+
+        let spec = CanvasSpec {
+            width,
+            height,
+            frame_rate: FrameRate::fps_30(),
+            color_space: ColorSpace::Srgb,
+            sample_rate: 48000,
+            mode: parse_project_mode(&mode),
+            background_color: ColorRgba::WHITE,
+        };
+
+        let mut project = Project::new_empty(id, clean_title.clone(), spec);
+        project.created_at_ms = now_ms;
+        project.updated_at_ms = now_ms;
+
+        // Add a default editable page scaled to the project canvas dimensions.
+        let scene_duration = kadra_doc::time::TimeMicros::from_seconds_f64(5.0);
+        let full_time =
+            kadra_doc::time::TimeRange::new(kadra_doc::time::TimeMicros::ZERO, scene_duration);
+        let mut scene = kadra_doc::scene::Scene::new("scene-page-1", "Page 1", scene_duration);
+
+        let w = width as f64;
+        let h = height as f64;
+        let card_w = (w * 0.8).max(64.0);
+        let card_h = (h * 0.8).max(64.0);
+        let card = kadra_doc::node::SceneNode::new_shape(
+            "node-card-bg",
+            "Background Card",
+            full_time,
+            kadra_doc::transform::Transform2D::from_pos_size(
+                kadra_doc::transform::Point2D::new(w / 2.0, h / 2.0),
+                kadra_doc::transform::Size2D::new(card_w, card_h),
+            ),
+            kadra_doc::node::ShapeNode {
+                shape_type: kadra_doc::node::ShapeType::RoundedRectangle {
+                    corner_radius: 24.0,
+                },
+                fill: kadra_doc::node::ShapeFill::Solid {
+                    color: ColorRgba::rgb(243, 244, 246),
+                },
+                stroke: Some(kadra_doc::node::ShapeStroke {
+                    color: ColorRgba::rgb(209, 213, 219),
+                    width: 2.0,
+                }),
+            },
+        );
+        scene.add_node(card);
+
+        let heading = kadra_doc::node::SceneNode::new_text(
+            "node-heading",
+            "Title Text",
+            full_time,
+            kadra_doc::transform::Transform2D::from_pos_size(
+                kadra_doc::transform::Point2D::new(w / 2.0, h / 2.0),
+                kadra_doc::transform::Size2D::new((w * 0.7).max(64.0), (h * 0.16).max(48.0)),
+            ),
+            kadra_doc::node::TextNode {
+                text: clean_title,
+                font_family: "Noto Sans".to_string(),
+                font_asset_id: None,
+                font_size: (w.min(h) * 0.06).clamp(24.0, 96.0),
+                font_weight: 700,
+                color: ColorRgba::rgb(17, 24, 39),
+                alignment: kadra_doc::node::TextAlignment::Center,
+                line_height: 1.2,
+                letter_spacing: 0.0,
+            },
+        );
+        scene.add_node(heading);
+        project.scenes.push(scene);
+
+        self.with_store(|store| {
+            store
+                .create_project(&project)
+                .map_err(|e| format!("Failed to create project: {e}"))?;
+            let meta = store
+                .get_project_meta(&project.id)
+                .map_err(|e| format!("Failed to fetch created project metadata: {e}"))?;
+            Ok(FfiProjectMeta::from(meta))
+        })
+    }
+
+    /// Lists all persisted projects sorted by `updated_at_ms` descending.
+    pub fn list_projects(&self) -> Result<Vec<FfiProjectMeta>, String> {
+        self.with_store(|store| {
+            let metas = store
+                .list_projects()
+                .map_err(|e| format!("Failed to list projects: {e}"))?;
+            Ok(metas.into_iter().map(FfiProjectMeta::from).collect())
+        })
+    }
+
+    /// Retrieves metadata for a single project, or `None` if not found.
+    pub fn get_project_meta(&self, id: String) -> Result<Option<FfiProjectMeta>, String> {
+        let project_id = kadra_doc::id::ProjectId::new(id);
+        self.with_store(|store| match store.get_project_meta(&project_id) {
+            Ok(meta) => Ok(Some(FfiProjectMeta::from(meta))),
+            Err(kadra_storage::StorageError::ProjectNotFound(_)) => Ok(None),
+            Err(e) => Err(format!("Failed to get project metadata: {e}")),
+        })
+    }
+
+    /// Loads the latest persisted snapshot JSON of a project.
+    pub fn load_project_json(&self, id: String) -> Result<String, String> {
+        let project_id = kadra_doc::id::ProjectId::new(id);
+        self.with_store(|store| {
+            let project = store
+                .load_latest_snapshot(&project_id)
+                .map_err(|e| format!("Failed to load project snapshot: {e}"))?;
+            project
+                .to_json()
+                .map_err(|e| format!("Failed to serialize loaded project: {e}"))
+        })
+    }
+
+    /// Persists a new transactional snapshot of the project JSON.
+    ///
+    /// On validation or write failure, SQLite rolls back the transaction and the
+    /// previous saved snapshot remains intact.
+    pub fn save_project_json(&self, project_json: String) -> Result<FfiProjectMeta, String> {
+        let mut project = Project::from_json(&project_json)
+            .map_err(|e| format!("Invalid project JSON for save: {e}"))?;
+        project.updated_at_ms = now_epoch_ms();
+        project
+            .validate()
+            .map_err(|e| format!("Project validation failed before save: {e}"))?;
+
+        self.with_store(|store| {
+            store
+                .save_snapshot(&project)
+                .map_err(|e| format!("Failed to save project snapshot: {e}"))?;
+            let meta = store
+                .get_project_meta(&project.id)
+                .map_err(|e| format!("Failed to fetch saved project metadata: {e}"))?;
+            Ok(FfiProjectMeta::from(meta))
+        })
+    }
+
+    /// Deletes a project and all its snapshots/logs. Returns `true` if deleted.
+    pub fn delete_project(&self, id: String) -> Result<bool, String> {
+        let project_id = kadra_doc::id::ProjectId::new(id);
+        self.with_store(|store| {
+            store
+                .delete_project(&project_id)
+                .map_err(|e| format!("Failed to delete project: {e}"))
+        })
+    }
+
+    /// Closes the session and releases SQLite resources.
+    pub fn close(&self) -> Result<(), String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|e| format!("Lock poisoned: {e}"))?;
+        *guard = None;
+        Ok(())
+    }
+
+    /// Returns true if the session is closed.
+    pub fn is_closed(&self) -> bool {
+        match self.inner.lock() {
+            Ok(g) => g.is_none(),
+            Err(_) => true,
+        }
+    }
+}
+
+/// Opens a persistent SQLite WAL project storage session in `storage_dir`.
+pub fn open_project_storage_session(storage_dir: String) -> Result<ProjectStorageSession, String> {
+    ProjectStorageSession::open(storage_dir)
+}
+
+/// Opens an in-memory project storage session for tests.
+pub fn open_in_memory_project_storage_session() -> Result<ProjectStorageSession, String> {
+    ProjectStorageSession::open_in_memory()
 }

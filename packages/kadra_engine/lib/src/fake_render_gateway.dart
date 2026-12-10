@@ -13,9 +13,18 @@ final class FakeRenderSession implements EngineRenderSession {
     required int initialWidth,
     required int initialHeight,
     int initialNodesCount = 1,
+    String? initialProjectJson,
+    List<EngineLoadedFont>? initialFonts,
   }) : _width = initialWidth,
        _height = initialHeight,
-       _nodesCount = initialNodesCount;
+       _nodesCount = initialNodesCount,
+       _lastProjectJson = initialProjectJson {
+    if (initialFonts != null) {
+      _fonts
+        ..clear()
+        ..addAll(initialFonts);
+    }
+  }
 
   @override
   final String sessionId;
@@ -85,7 +94,7 @@ final class FakeRenderSession implements EngineRenderSession {
       timestampUs: timestampUs,
     );
     for (final EngineNodeBounds b in bounds.reversed) {
-      if (!b.isVisible || b.isLocked) continue;
+      if (!b.isVisible || b.effectiveLocked) continue;
       if (x >= b.aabbX &&
           x <= b.aabbRight &&
           y >= b.aabbY &&
@@ -121,12 +130,171 @@ final class FakeRenderSession implements EngineRenderSession {
           }
 
           if (targetScene != null && targetScene['nodes'] is List) {
-            for (final dynamic n in targetScene['nodes'] as List<dynamic>) {
+            final List<dynamic> rawNodes =
+                targetScene['nodes'] as List<dynamic>;
+            final Map<String, Map<String, dynamic>> nodeById =
+                <String, Map<String, dynamic>>{};
+            for (final dynamic item in rawNodes) {
+              if (item is Map<String, dynamic> && item['id'] is String) {
+                nodeById[item['id'] as String] = item;
+              }
+            }
+
+            bool computeEffectiveLocked(Map<String, dynamic> node) {
+              if (node['is_locked'] as bool? ?? false) return true;
+              final Set<String> visited = <String>{};
+              final String? selfId = node['id'] as String?;
+              if (selfId != null) visited.add(selfId);
+              String? currParent = node['parent_id'] as String?;
+              while (currParent != null) {
+                if (!visited.add(currParent)) break;
+                final Map<String, dynamic>? parent = nodeById[currParent];
+                if (parent == null) break;
+                if (parent['is_locked'] as bool? ?? false) return true;
+                currParent = parent['parent_id'] as String?;
+              }
+              return false;
+            }
+
+            bool computeEffectiveVisible(Map<String, dynamic> node) {
+              if (!(node['is_visible'] as bool? ?? true)) return false;
+              final Set<String> visited = <String>{};
+              final String? selfId = node['id'] as String?;
+              if (selfId != null) visited.add(selfId);
+              String? currParent = node['parent_id'] as String?;
+              while (currParent != null) {
+                if (!visited.add(currParent)) break;
+                final Map<String, dynamic>? parent = nodeById[currParent];
+                if (parent == null) break;
+                if (!(parent['is_visible'] as bool? ?? true)) return false;
+                currParent = parent['parent_id'] as String?;
+              }
+              return true;
+            }
+
+            final List<dynamic> rawTracks =
+                (targetScene['tracks'] as List<dynamic>?) ?? <dynamic>[];
+
+            (int, int) trackSortKey(String? tid) {
+              if (tid != null) {
+                for (int i = 0; i < rawTracks.length; i++) {
+                  final dynamic t = rawTracks[i];
+                  if (t is Map<String, dynamic> && t['id'] == tid) {
+                    return ((t['z_index'] as num?)?.toInt() ?? 0, i);
+                  }
+                }
+              }
+              return (0, 0x7fffffff);
+            }
+
+            List<int> orderedChildren(String parentId) {
+              final Map<String, int> childPos = <String, int>{};
+              final Map<String, dynamic>? parent = nodeById[parentId];
+              if (parent != null) {
+                final dynamic kind = parent['kind'];
+                if (kind is Map<String, dynamic> &&
+                    kind['kind'] == 'group' &&
+                    kind['data'] is Map<String, dynamic>) {
+                  final dynamic rawIds =
+                      (kind['data'] as Map<String, dynamic>)['children_ids'];
+                  if (rawIds is List<dynamic>) {
+                    for (int i = 0; i < rawIds.length; i++) {
+                      childPos.putIfAbsent(rawIds[i].toString(), () => i);
+                    }
+                  }
+                }
+              }
+              final List<int> list = <int>[];
+              for (int i = 0; i < rawNodes.length; i++) {
+                final dynamic item = rawNodes[i];
+                if (item is Map<String, dynamic> &&
+                    item['parent_id'] == parentId) {
+                  list.add(i);
+                }
+              }
+              list.sort((int a, int b) {
+                final Map<String, dynamic> na =
+                    rawNodes[a] as Map<String, dynamic>;
+                final Map<String, dynamic> nb =
+                    rawNodes[b] as Map<String, dynamic>;
+                final int za = (na['z_index'] as num?)?.toInt() ?? 0;
+                final int zb = (nb['z_index'] as num?)?.toInt() ?? 0;
+                if (za != zb) return za.compareTo(zb);
+                final int pa =
+                    childPos[na['id']?.toString() ?? ''] ?? 0x7fffffff;
+                final int pb =
+                    childPos[nb['id']?.toString() ?? ''] ?? 0x7fffffff;
+                if (pa != pb) return pa.compareTo(pb);
+                return a.compareTo(b);
+              });
+              return list;
+            }
+
+            final List<int> roots = <int>[];
+            for (int i = 0; i < rawNodes.length; i++) {
+              final dynamic item = rawNodes[i];
+              if (item is! Map<String, dynamic>) continue;
+              final String? pid = item['parent_id'] as String?;
+              if (pid == null || !nodeById.containsKey(pid)) {
+                roots.add(i);
+              }
+            }
+            roots.sort((int a, int b) {
+              final Map<String, dynamic> na =
+                  rawNodes[a] as Map<String, dynamic>;
+              final Map<String, dynamic> nb =
+                  rawNodes[b] as Map<String, dynamic>;
+              final (int tza, int tia) = trackSortKey(
+                na['track_id'] as String?,
+              );
+              final (int tzb, int tib) = trackSortKey(
+                nb['track_id'] as String?,
+              );
+              if (tza != tzb) return tza.compareTo(tzb);
+              if (tia != tib) return tia.compareTo(tib);
+              final int za = (na['z_index'] as num?)?.toInt() ?? 0;
+              final int zb = (nb['z_index'] as num?)?.toInt() ?? 0;
+              if (za != zb) return za.compareTo(zb);
+              return a.compareTo(b);
+            });
+
+            final List<int> orderedIndices = <int>[];
+            final Set<String> visitedOrder = <String>{};
+            void visitOrder(int idx) {
+              final Map<String, dynamic> item =
+                  rawNodes[idx] as Map<String, dynamic>;
+              final String id = item['id']?.toString() ?? '$idx';
+              if (!visitedOrder.add(id)) return;
+              orderedIndices.add(idx);
+              for (final int childIdx in orderedChildren(id)) {
+                visitOrder(childIdx);
+              }
+            }
+
+            for (final int r in roots) {
+              visitOrder(r);
+            }
+            for (int i = 0; i < rawNodes.length; i++) {
+              final dynamic item = rawNodes[i];
+              if (item is Map<String, dynamic>) {
+                final String id = item['id']?.toString() ?? '$i';
+                if (visitedOrder.add(id)) orderedIndices.add(i);
+              }
+            }
+
+            for (final int idx in orderedIndices) {
+              final dynamic n = rawNodes[idx];
               if (n is! Map<String, dynamic>) continue;
+              final dynamic rawKind = n['kind'];
+              if (rawKind is Map<String, dynamic>) {
+                final String? kindName = rawKind['kind'] as String?;
+                if (kindName == 'group' || kindName == 'audio') continue;
+              }
               final String nodeId = n['id'] as String? ?? 'node';
               final String? parentId = n['parent_id'] as String?;
-              final bool isVisible = n['is_visible'] as bool? ?? true;
+              final bool isVisible = computeEffectiveVisible(n);
               final bool isLocked = n['is_locked'] as bool? ?? false;
+              final bool effectiveLocked = computeEffectiveLocked(n);
               final int zIndex = n['z_index'] as int? ?? 0;
               final Map<String, dynamic>? transform =
                   n['transform'] as Map<String, dynamic>?;
@@ -162,6 +330,7 @@ final class FakeRenderSession implements EngineRenderSession {
                   parentId: parentId,
                   isVisible: isVisible,
                   isLocked: isLocked,
+                  effectiveLocked: effectiveLocked,
                   zIndex: zIndex,
                   aabbX: x,
                   aabbY: y,
@@ -273,6 +442,23 @@ final class FakeRenderSession implements EngineRenderSession {
   }
 
   @override
+  Future<int> syncProjectImages({required String assetStoreRoot}) async {
+    _checkNotClosed();
+    return 0;
+  }
+
+  @override
+  Future<({int width, int height})?> loadImageFromStore({
+    required String assetStoreRoot,
+    required String assetId,
+    required String hash,
+    required String fileExtension,
+  }) async {
+    _checkNotClosed();
+    return (width: 800, height: 600);
+  }
+
+  @override
   Future<void> close() async {
     _closed = true;
   }
@@ -339,6 +525,7 @@ final class FakeRenderGateway implements RenderGateway {
       initialWidth: effectiveWidth,
       initialHeight: effectiveHeight,
       initialNodesCount: nodesCount,
+      initialProjectJson: projectJson,
     );
   }
 

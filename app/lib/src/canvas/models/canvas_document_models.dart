@@ -376,6 +376,9 @@ sealed class NodeKindSnapshot {
   Map<String, dynamic> toJson();
 }
 
+/// Sentinel distinguishing an omitted optional argument from an explicit `null`.
+const Object _unset = Object();
+
 /// Text node payload snapshot.
 final class TextNodeSnapshot extends NodeKindSnapshot {
   const TextNodeSnapshot({
@@ -430,6 +433,12 @@ final class TextNodeSnapshot extends NodeKindSnapshot {
     );
   }
 
+  /// Creates a copy of this [TextNodeSnapshot].
+  ///
+  /// For [fontAssetId]:
+  /// - omit the argument to keep the existing `fontAssetId`;
+  /// - pass a `String` to assign a project font asset ID;
+  /// - explicitly pass `null` to clear `fontAssetId` (e.g. when switching to a builtin font).
   TextNodeSnapshot copyWith({
     String? text,
     String? fontFamily,
@@ -439,7 +448,7 @@ final class TextNodeSnapshot extends NodeKindSnapshot {
     TextAlignmentEnum? alignment,
     double? letterSpacing,
     double? lineHeight,
-    String? fontAssetId,
+    Object? fontAssetId = _unset,
   }) {
     return TextNodeSnapshot(
       text: text ?? this.text,
@@ -450,7 +459,9 @@ final class TextNodeSnapshot extends NodeKindSnapshot {
       alignment: alignment ?? this.alignment,
       letterSpacing: letterSpacing ?? this.letterSpacing,
       lineHeight: lineHeight ?? this.lineHeight,
-      fontAssetId: fontAssetId ?? this.fontAssetId,
+      fontAssetId: identical(fontAssetId, _unset)
+          ? this.fontAssetId
+          : fontAssetId as String?,
     );
   }
 }
@@ -726,6 +737,7 @@ class NodeSnapshot {
     required this.isLocked,
     required this.zIndex,
     this.parentId,
+    this.trackId,
     required this.blendMode,
     required this.opacity,
     required this.transform,
@@ -738,10 +750,48 @@ class NodeSnapshot {
   final bool isLocked;
   final int zIndex;
   final String? parentId;
+  final String? trackId;
   final BlendModeEnum blendMode;
   final double opacity;
   final TransformSnapshot transform;
   final NodeKindSnapshot kind;
+
+  /// Serializes this node snapshot to Kadra's Rust `SceneNode` JSON schema.
+  Map<String, dynamic> toJson({required int sceneDurationUs}) {
+    final Map<String, dynamic> kindJson;
+    switch (kind) {
+      case TextNodeSnapshot():
+        kindJson = <String, dynamic>{'kind': 'text', 'data': kind.toJson()};
+      case ShapeNodeSnapshot():
+        kindJson = <String, dynamic>{'kind': 'shape', 'data': kind.toJson()};
+      case ImageNodeSnapshot():
+        kindJson = <String, dynamic>{'kind': 'image', 'data': kind.toJson()};
+      case VideoNodeSnapshot():
+        kindJson = <String, dynamic>{'kind': 'video', 'data': kind.toJson()};
+      case GroupNodeSnapshot():
+        kindJson = <String, dynamic>{'kind': 'group', 'data': kind.toJson()};
+      case UnknownNodeSnapshot():
+        kindJson = kind.toJson();
+    }
+
+    return <String, dynamic>{
+      'id': id,
+      'name': name,
+      'time_range': <String, dynamic>{
+        'start': 0,
+        'duration': sceneDurationUs > 0 ? sceneDurationUs : 5000000,
+      },
+      'track_id': trackId,
+      'parent_id': parentId,
+      'transform': transform.toJson(),
+      'opacity': <String, dynamic>{'type': 'static', 'value': opacity},
+      'blend_mode': blendMode.schemaValue,
+      'is_visible': isVisible,
+      'is_locked': isLocked,
+      'z_index': zIndex,
+      'kind': kindJson,
+    };
+  }
 
   factory NodeSnapshot.fromMap(Map<String, dynamic> map) {
     final String id = map['id'] as String? ?? '';
@@ -750,6 +800,7 @@ class NodeSnapshot {
     final bool isLocked = map['is_locked'] as bool? ?? false;
     final int zIndex = (map['z_index'] as num?)?.toInt() ?? 0;
     final String? parentId = map['parent_id'] as String?;
+    final String? trackId = map['track_id'] as String?;
     final BlendModeEnum blendMode = BlendModeEnum.fromString(
       map['blend_mode'] as String?,
     );
@@ -812,12 +863,60 @@ class NodeSnapshot {
       isLocked: isLocked,
       zIndex: zIndex,
       parentId: parentId,
+      trackId: trackId,
       blendMode: blendMode,
       opacity: opacity,
       transform: transform,
       kind: kind,
     );
   }
+}
+
+/// Snapshot of a timeline track inside a scene.
+@immutable
+class TrackSnapshot {
+  const TrackSnapshot({
+    required this.id,
+    required this.name,
+    required this.zIndex,
+    this.isVisible = true,
+    this.isLocked = false,
+  });
+
+  final String id;
+  final String name;
+  final int zIndex;
+  final bool isVisible;
+  final bool isLocked;
+
+  factory TrackSnapshot.fromMap(Map<String, dynamic> map) {
+    return TrackSnapshot(
+      id: map['id'] as String? ?? '',
+      name: map['name'] as String? ?? 'Track',
+      zIndex: (map['z_index'] as num?)?.toInt() ?? 0,
+      isVisible: map['is_visible'] as bool? ?? true,
+      isLocked: map['is_locked'] as bool? ?? false,
+    );
+  }
+}
+
+/// A single flattened row entry for rendering `LayerTreePanel` in deterministic
+/// top-to-bottom visual stacking order.
+@immutable
+class LayerTreeEntry {
+  const LayerTreeEntry({
+    required this.node,
+    required this.depth,
+    required this.sceneIndex,
+    required this.siblingIndexFromBottom,
+    required this.siblingCount,
+  });
+
+  final NodeSnapshot node;
+  final int depth;
+  final int sceneIndex;
+  final int siblingIndexFromBottom;
+  final int siblingCount;
 }
 
 /// Snapshot of a scene / page.
@@ -828,12 +927,14 @@ class SceneSnapshot {
     required this.name,
     required this.durationUs,
     required this.nodes,
+    this.tracks = const <TrackSnapshot>[],
   });
 
   final String id;
   final String name;
   final int durationUs;
   final List<NodeSnapshot> nodes;
+  final List<TrackSnapshot> tracks;
 
   NodeSnapshot? findNode(String id) {
     for (final NodeSnapshot node in nodes) {
@@ -842,10 +943,227 @@ class SceneSnapshot {
     return null;
   }
 
+  /// Computes whether [nodeId] is effectively locked (itself or any ancestor group).
+  ///
+  /// Uses a visited set to guarantee termination on malformed cyclic hierarchies.
+  /// Never serialized to the document.
+  bool isNodeEffectivelyLocked(String nodeId) {
+    final NodeSnapshot? node = findNode(nodeId);
+    if (node == null) return false;
+    if (node.isLocked) return true;
+
+    final Set<String> visited = <String>{node.id};
+    String? currParent = node.parentId;
+    while (currParent != null) {
+      if (!visited.add(currParent)) break;
+      final NodeSnapshot? parent = findNode(currParent);
+      if (parent == null) break;
+      if (parent.isLocked) return true;
+      currParent = parent.parentId;
+    }
+    return false;
+  }
+
+  /// Returns true when [nodeId] is locked through an ancestor group while its
+  /// own `isLocked` flag is false.
+  bool isNodeLockedByAncestor(String nodeId) {
+    final NodeSnapshot? node = findNode(nodeId);
+    if (node == null) return false;
+    return !node.isLocked && isNodeEffectivelyLocked(nodeId);
+  }
+
+  /// Computes nesting depth of [nodeId] (0 = root level), guarded against cycles.
+  int nodeDepth(String nodeId) {
+    final NodeSnapshot? node = findNode(nodeId);
+    if (node == null) return 0;
+    int depth = 0;
+    final Set<String> visited = <String>{node.id};
+    String? currParent = node.parentId;
+    while (currParent != null) {
+      if (!visited.add(currParent)) break;
+      final NodeSnapshot? parent = findNode(currParent);
+      if (parent == null) break;
+      depth++;
+      currParent = parent.parentId;
+    }
+    return depth;
+  }
+
+  /// Deterministic `(track_z_index, track_idx)` sort key matching Rust `Scene::track_sort_key`.
+  (int, int) trackSortKey(String? trackId) {
+    if (trackId != null) {
+      for (int i = 0; i < tracks.length; i++) {
+        if (tracks[i].id == trackId) {
+          return (tracks[i].zIndex, i);
+        }
+      }
+    }
+    return (0, 0x7fffffff);
+  }
+
+  /// Returns indices in [nodes] of root-level nodes sorted bottom-to-top,
+  /// matching Rust `Scene::ordered_root_indices`.
+  List<int> orderedRootIndices() {
+    final Set<String> existing = <String>{
+      for (final NodeSnapshot n in nodes) n.id,
+    };
+    final List<int> roots = <int>[];
+    for (int i = 0; i < nodes.length; i++) {
+      final String? pid = nodes[i].parentId;
+      if (pid == null || !existing.contains(pid)) {
+        roots.add(i);
+      }
+    }
+    roots.sort((int a, int b) {
+      final NodeSnapshot na = nodes[a];
+      final NodeSnapshot nb = nodes[b];
+      final (int tza, int tia) = trackSortKey(na.trackId);
+      final (int tzb, int tib) = trackSortKey(nb.trackId);
+      if (tza != tzb) return tza.compareTo(tzb);
+      if (tia != tib) return tia.compareTo(tib);
+      if (na.zIndex != nb.zIndex) return na.zIndex.compareTo(nb.zIndex);
+      return a.compareTo(b);
+    });
+    return roots;
+  }
+
+  /// Returns indices in [nodes] of direct children of [parentId] sorted bottom-to-top,
+  /// matching Rust `Scene::ordered_children_indices`.
+  List<int> orderedChildrenIndices(String parentId) {
+    final Map<String, int> childPos = <String, int>{};
+    final NodeSnapshot? parent = findNode(parentId);
+    if (parent != null && parent.kind is GroupNodeSnapshot) {
+      final List<String> ids = (parent.kind as GroupNodeSnapshot).childrenIds;
+      for (int i = 0; i < ids.length; i++) {
+        childPos.putIfAbsent(ids[i], () => i);
+      }
+    }
+    final List<int> children = <int>[];
+    for (int i = 0; i < nodes.length; i++) {
+      if (nodes[i].parentId == parentId) {
+        children.add(i);
+      }
+    }
+    children.sort((int a, int b) {
+      final NodeSnapshot na = nodes[a];
+      final NodeSnapshot nb = nodes[b];
+      if (na.zIndex != nb.zIndex) return na.zIndex.compareTo(nb.zIndex);
+      final int pa = childPos[na.id] ?? 0x7fffffff;
+      final int pb = childPos[nb.id] ?? 0x7fffffff;
+      if (pa != pb) return pa.compareTo(pb);
+      return a.compareTo(b);
+    });
+    return children;
+  }
+
+  /// Returns indices in [nodes] in canonical bottom-to-top composition order,
+  /// matching Rust `Scene::composition_order_indices`.
+  List<int> compositionOrderIndices() {
+    final List<int> result = <int>[];
+    final Set<String> visited = <String>{};
+    void visit(int idx) {
+      final NodeSnapshot node = nodes[idx];
+      if (!visited.add(node.id)) return;
+      result.add(idx);
+      for (final int childIdx in orderedChildrenIndices(node.id)) {
+        visit(childIdx);
+      }
+    }
+
+    for (final int rootIdx in orderedRootIndices()) {
+      visit(rootIdx);
+    }
+    for (int i = 0; i < nodes.length; i++) {
+      if (visited.add(nodes[i].id)) {
+        result.add(i);
+      }
+    }
+    return result;
+  }
+
+  /// Builds top-to-bottom entries for `LayerTreePanel` display matching the exact
+  /// visual stacking order (top-most layer on top, group children nested beneath their group).
+  List<LayerTreeEntry> buildLayerTreeEntries() {
+    final List<LayerTreeEntry> entries = <LayerTreeEntry>[];
+    final Set<String> visited = <String>{};
+
+    // Precompute root sibling counts per track_id for accurate scope indexing
+    final Map<String?, List<int>> rootsByTrack = <String?, List<int>>{};
+    final List<int> allRoots = orderedRootIndices();
+    for (final int idx in allRoots) {
+      final String? tid = nodes[idx].trackId;
+      rootsByTrack.putIfAbsent(tid, () => <int>[]).add(idx);
+    }
+
+    void emitBranch(
+      int nodeIdx,
+      int depth,
+      int siblingIndexFromBottom,
+      int siblingCount,
+    ) {
+      final NodeSnapshot node = nodes[nodeIdx];
+      if (!visited.add(node.id)) return;
+      entries.add(
+        LayerTreeEntry(
+          node: node,
+          depth: depth,
+          sceneIndex: nodeIdx,
+          siblingIndexFromBottom: siblingIndexFromBottom,
+          siblingCount: siblingCount,
+        ),
+      );
+
+      final List<int> children = orderedChildrenIndices(node.id);
+      for (int i = children.length - 1; i >= 0; i--) {
+        emitBranch(children[i], depth + 1, i, children.length);
+      }
+    }
+
+    for (int i = allRoots.length - 1; i >= 0; i--) {
+      final int idx = allRoots[i];
+      final String? tid = nodes[idx].trackId;
+      final List<int> trackSiblings = rootsByTrack[tid] ?? <int>[idx];
+      final int sibFromBottom = trackSiblings.indexOf(idx);
+      emitBranch(
+        idx,
+        0,
+        sibFromBottom >= 0 ? sibFromBottom : 0,
+        trackSiblings.length,
+      );
+    }
+
+    // Safety fallback for any malformed cyclic nodes
+    for (int i = nodes.length - 1; i >= 0; i--) {
+      if (visited.add(nodes[i].id)) {
+        entries.add(
+          LayerTreeEntry(
+            node: nodes[i],
+            depth: 0,
+            sceneIndex: i,
+            siblingIndexFromBottom: 0,
+            siblingCount: 1,
+          ),
+        );
+      }
+    }
+
+    return entries;
+  }
+
   factory SceneSnapshot.fromMap(Map<String, dynamic> map) {
     final String id = map['id'] as String? ?? '';
     final String name = map['name'] as String? ?? 'Page';
     final int durationUs = (map['duration'] as num?)?.toInt() ?? 5000000;
+
+    final List<dynamic>? rawTracks = map['tracks'] as List<dynamic>?;
+    final List<TrackSnapshot> tracks = <TrackSnapshot>[];
+    if (rawTracks != null) {
+      for (final dynamic item in rawTracks) {
+        if (item is Map<String, dynamic>) {
+          tracks.add(TrackSnapshot.fromMap(item));
+        }
+      }
+    }
 
     final List<dynamic>? rawNodes = map['nodes'] as List<dynamic>?;
     final List<NodeSnapshot> nodes = <NodeSnapshot>[];
@@ -862,6 +1180,7 @@ class SceneSnapshot {
       name: name,
       durationUs: durationUs,
       nodes: nodes,
+      tracks: tracks,
     );
   }
 }

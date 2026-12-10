@@ -139,6 +139,7 @@ final class NativeDocumentSession implements EngineDocumentSession {
             parentId: b.parentId,
             isVisible: b.isVisible,
             isLocked: b.isLocked,
+            effectiveLocked: b.effectiveLocked,
             zIndex: b.zIndex,
             aabbX: b.aabbX,
             aabbY: b.aabbY,
