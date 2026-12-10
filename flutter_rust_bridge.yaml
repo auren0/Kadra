@@ -1,0 +1,7 @@
+rust_input: "crate::api"
+rust_root: "rust/crates/kadra_core"
+rust_output: "rust/crates/kadra_core/src/frb_generated.rs"
+dart_output: "packages/kadra_engine/lib/src/frb_generated"
+dart_root: "packages/kadra_engine"
+c_output: "packages/kadra_engine/c_output/frb.h"
+auto_upgrade_dependency: false

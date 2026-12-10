@@ -1,0 +1,29 @@
+name: kadra_app
+description: "Kadra — free, local-first design and video editor (application shell)."
+publish_to: 'none'
+version: 0.1.0+1
+resolution: workspace
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_riverpod: ^3.5.0
+  file_selector: ^1.1.0
+  super_drag_and_drop: ^0.9.1
+  ffi: ^2.1.3
+  kadra_design:
+    path: ../packages/kadra_design
+  kadra_engine:
+    path: ../packages/kadra_engine
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  # Material icons font is intentionally NOT bundled (ADR-0002, ADR-0003).
+  uses-material-design: false

@@ -1,0 +1,12 @@
+# Dart pub workspace root (see DECISIONS.md, ADR-0001).
+# One shared pubspec.lock lives here; every member declares `resolution: workspace`.
+name: kadra_workspace
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+
+workspace:
+  - app
+  - packages/kadra_design
+  - packages/kadra_engine

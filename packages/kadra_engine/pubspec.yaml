@@ -1,0 +1,16 @@
+name: kadra_engine
+description: "Dart-side contract of the Kadra engine: gateway interface, cancellable jobs, fake implementation. Later hosts flutter_rust_bridge bindings and Web adapters."
+publish_to: none
+version: 0.1.0
+resolution: workspace
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  meta: ^1.16.0
+  flutter_rust_bridge: ^2.13.0
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.25.0

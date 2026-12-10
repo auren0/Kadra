@@ -1,0 +1,18 @@
+[package]
+name = "kadra_core"
+version = "0.1.0"
+edition = "2021"
+authors = ["Kadra Contributors"]
+description = "Core engine definitions, capability models, and cancellation primitives for Kadra"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "lib"]
+
+[dependencies]
+flutter_rust_bridge = "=2.13.0"
+kadra_doc = { path = "../kadra_doc" }
+kadra_render = { path = "../kadra_render" }
+kadra_storage = { path = "../kadra_storage" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

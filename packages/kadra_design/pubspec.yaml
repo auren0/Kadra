@@ -1,0 +1,23 @@
+name: kadra_design
+description: "Kadra design system: tokens, theme, typography, fonts, icons and primitive widgets. No Material/Cupertino."
+publish_to: none
+version: 0.1.0
+resolution: workspace
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # Microsoft Fluent UI System Icons (MIT). Only referenced from lib/src/icons/.
+  fluentui_system_icons: ^1.1.273
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  # Fonts are registered here once files are added to assets/fonts/ (see assets/fonts/README.md
+  # and lib/src/typography/font_registry.dart). Until then the platform default font is used.
